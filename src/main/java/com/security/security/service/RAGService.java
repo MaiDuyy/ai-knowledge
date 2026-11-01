@@ -1319,8 +1319,11 @@ public class RAGService {
         // Parent-Child Context Expansion
         List<org.springframework.ai.document.Document> expandedParentChildDocs = expandParentChildContext(blendedDocs);
 
+        // Merge adjacent sibling chunks (if consecutive chunkIndex from same doc and no parentId)
+        List<org.springframework.ai.document.Document> mergedDocs = mergeAdjacentSiblingChunks(expandedParentChildDocs);
+
         // 4. Graph Context Expansion
-        List<org.springframework.ai.document.Document> graphExpandedDocs = expandContextWithWikiGraph(expandedParentChildDocs, permissions, userId);
+        List<org.springframework.ai.document.Document> graphExpandedDocs = expandContextWithWikiGraph(mergedDocs, permissions, userId);
 
         // 6. LLM Reranking — score and select top-N most relevant documents
         return rerankService.rerank(query, graphExpandedDocs);
@@ -1457,5 +1460,65 @@ public class RAGService {
             finalized.add(d);
         }
         return finalized;
+    }
+
+    private List<org.springframework.ai.document.Document> mergeAdjacentSiblingChunks(List<org.springframework.ai.document.Document> docs) {
+        if (docs == null || docs.size() <= 1) return docs != null ? docs : List.of();
+
+        List<org.springframework.ai.document.Document> result = new ArrayList<>();
+        int i = 0;
+        while (i < docs.size()) {
+            org.springframework.ai.document.Document current = docs.get(i);
+            Map<String, Object> currentMeta = current.getMetadata();
+
+            boolean hasParent = currentMeta != null && (currentMeta.containsKey("parentId") || Boolean.TRUE.equals(currentMeta.get("expandedFromChild")));
+            String docId = currentMeta != null && currentMeta.get("documentId") != null ? currentMeta.get("documentId").toString() : null;
+            Integer chunkIdx = parseInteger(currentMeta != null ? currentMeta.get("chunkIndex") : null);
+
+            if (!hasParent && docId != null && chunkIdx != null && (i + 1 < docs.size())) {
+                org.springframework.ai.document.Document next = docs.get(i + 1);
+                Map<String, Object> nextMeta = next.getMetadata();
+                boolean nextHasParent = nextMeta != null && (nextMeta.containsKey("parentId") || Boolean.TRUE.equals(nextMeta.get("expandedFromChild")));
+                String nextDocId = nextMeta != null && nextMeta.get("documentId") != null ? nextMeta.get("documentId").toString() : null;
+                Integer nextChunkIdx = parseInteger(nextMeta != null ? nextMeta.get("chunkIndex") : null);
+
+                if (!nextHasParent && docId.equals(nextDocId) && nextChunkIdx != null && (nextChunkIdx == chunkIdx + 1)) {
+                    double score1 = extractEffectiveScore(current);
+                    double score2 = extractEffectiveScore(next);
+                    double maxScore = Math.max(score1, score2);
+
+                    String mergedText = current.getText() + "\n\n" + next.getText();
+                    Map<String, Object> mergedMeta = new HashMap<>(currentMeta);
+                    mergedMeta.put("chunkIndex", chunkIdx + "-" + nextChunkIdx);
+                    mergedMeta.put("effectiveScore", maxScore);
+                    mergedMeta.put("mergedAdjacent", true);
+
+                    org.springframework.ai.document.Document mergedDoc = org.springframework.ai.document.Document.builder()
+                            .id(current.getId())
+                            .text(mergedText)
+                            .metadata(mergedMeta)
+                            .score(maxScore)
+                            .build();
+
+                    result.add(mergedDoc);
+                    log.info("[RAGService] Merged adjacent sibling chunks {} and {} for documentId={}", chunkIdx, nextChunkIdx, docId);
+                    i += 2;
+                    continue;
+                }
+            }
+
+            result.add(current);
+            i++;
+        }
+        return result;
+    }
+
+    private Integer parseInteger(Object val) {
+        if (val == null) return null;
+        try {
+            return Integer.parseInt(val.toString());
+        } catch (Exception e) {
+            return null;
+        }
     }
 }

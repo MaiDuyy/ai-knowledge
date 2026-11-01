@@ -6,6 +6,9 @@ import org.springframework.stereotype.Component;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.jsoup.Jsoup;
+import org.jsoup.nodes.Element;
+import org.jsoup.select.Elements;
 
 /**
  * SemanticMarkdownChunker — Docling HierarchicalChunker + HybridChunker in Java.
@@ -115,9 +118,15 @@ public class SemanticMarkdownChunker {
      * @param markdown  Clean Markdown from HtmlToMarkdownConverter
      * @return          List of ChunkResult, each with contextualized text + title
      */
+    private static final Pattern HTML_TABLE_PATTERN = Pattern.compile("(?is)<table[^>]*>(.*?)</table>");
+
     public List<ChunkResult> chunk(String markdown) {
+        if (markdown == null || markdown.isBlank()) {
+            return Collections.emptyList();
+        }
+        String normalizedMarkdown = normalizeHtmlTables(markdown);
         // Phase 1: Parse Markdown → flat structural item list
-        List<DocItem> items = parseItems(markdown);
+        List<DocItem> items = parseItems(normalizedMarkdown);
         log.debug("[Chunk] Phase1 items={}", items.size());
 
         // Phase 2: HierarchicalChunker — assign heading context to each item
@@ -715,5 +724,79 @@ public class SemanticMarkdownChunker {
         if (title.matches("^\\d+\\.\\d+\\s+.*") || title.matches("^\\d+\\.\\d+\\.\\s+.*"))         return 3;
         if (title.matches("^\\d+\\s+.*") || title.matches("^\\d+\\.\\s+.*"))                 return 2;
         return rawLevel;
+    }
+
+    public String normalizeHtmlTables(String markdown) {
+        if (markdown == null || !markdown.contains("<table")) {
+            return markdown;
+        }
+
+        Matcher matcher = HTML_TABLE_PATTERN.matcher(markdown);
+        StringBuilder sb = new StringBuilder();
+        while (matcher.find()) {
+            String tableHtml = matcher.group(0);
+            String markdownTable = convertHtmlTableToMarkdown(tableHtml);
+            matcher.appendReplacement(sb, Matcher.quoteReplacement("\n\n" + markdownTable + "\n\n"));
+        }
+        matcher.appendTail(sb);
+        return sb.toString();
+    }
+
+    private String convertHtmlTableToMarkdown(String tableHtml) {
+        try {
+            org.jsoup.nodes.Document doc = Jsoup.parseBodyFragment(tableHtml);
+            Element table = doc.selectFirst("table");
+            if (table == null) return tableHtml;
+
+            Elements rows = table.select("tr");
+            if (rows.isEmpty()) return "";
+
+            List<List<String>> tableData = new ArrayList<>();
+            int maxCols = 0;
+
+            for (Element row : rows) {
+                Elements cells = row.select("th, td");
+                if (cells.isEmpty()) continue;
+                List<String> rowData = new ArrayList<>();
+                for (Element cell : cells) {
+                    String text = cell.text().trim().replace("|", "\\|").replace("\n", " ");
+                    rowData.add(text);
+                }
+                maxCols = Math.max(maxCols, rowData.size());
+                tableData.add(rowData);
+            }
+
+            if (tableData.isEmpty() || maxCols == 0) return "";
+
+            StringBuilder md = new StringBuilder();
+            // Header row
+            List<String> headers = tableData.get(0);
+            md.append("| ");
+            for (int c = 0; c < maxCols; c++) {
+                String val = c < headers.size() ? headers.get(c) : "Column " + (c + 1);
+                md.append(val.isBlank() ? " " : val).append(" | ");
+            }
+            md.append("\n| ");
+            for (int c = 0; c < maxCols; c++) {
+                md.append("--- | ");
+            }
+            md.append("\n");
+
+            // Data rows (start from index 1)
+            for (int r = 1; r < tableData.size(); r++) {
+                List<String> row = tableData.get(r);
+                md.append("| ");
+                for (int c = 0; c < maxCols; c++) {
+                    String val = c < row.size() ? row.get(c) : "";
+                    md.append(val.isBlank() ? " " : val).append(" | ");
+                }
+                md.append("\n");
+            }
+
+            return md.toString().strip();
+        } catch (Exception e) {
+            log.warn("[SemanticMarkdownChunker] Failed to parse HTML table: {}", e.getMessage());
+            return tableHtml;
+        }
     }
 }

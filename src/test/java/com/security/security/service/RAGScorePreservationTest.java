@@ -175,5 +175,58 @@ class RAGScorePreservationTest {
         assertThat(level).isEqualTo("HIGH");
         assertThat(score).isGreaterThanOrEqualTo(0.75);
     }
+
+    @Test
+    @DisplayName("mergeAdjacentSiblingChunks merges consecutive chunks without parentId from same document")
+    void testMergeAdjacentSiblingChunks() throws Exception {
+        Map<String, Object> meta1 = new HashMap<>();
+        meta1.put("documentId", "77");
+        meta1.put("chunkIndex", "2");
+        meta1.put("effectiveScore", 0.70);
+
+        Document chunk1 = Document.builder()
+                .id("c-1")
+                .text("First section of flat text.")
+                .metadata(meta1)
+                .score(0.70)
+                .build();
+
+        Map<String, Object> meta2 = new HashMap<>();
+        meta2.put("documentId", "77");
+        meta2.put("chunkIndex", "3");
+        meta2.put("effectiveScore", 0.86);
+
+        Document chunk2 = Document.builder()
+                .id("c-2")
+                .text("Second adjacent section of flat text.")
+                .metadata(meta2)
+                .score(0.86)
+                .build();
+
+        Map<String, Object> meta3 = new HashMap<>();
+        meta3.put("documentId", "99");
+        meta3.put("chunkIndex", "0");
+        meta3.put("effectiveScore", 0.65);
+
+        Document chunk3 = Document.builder()
+                .id("c-3")
+                .text("Unrelated document content.")
+                .metadata(meta3)
+                .score(0.65)
+                .build();
+
+        Method mergeMethod = RAGService.class.getDeclaredMethod("mergeAdjacentSiblingChunks", List.class);
+        mergeMethod.setAccessible(true);
+
+        @SuppressWarnings("unchecked")
+        List<Document> merged = (List<Document>) mergeMethod.invoke(ragService, List.of(chunk1, chunk2, chunk3));
+
+        assertThat(merged).hasSize(2);
+        Document mergedDoc = merged.get(0);
+        assertThat(mergedDoc.getText()).isEqualTo("First section of flat text.\n\nSecond adjacent section of flat text.");
+        assertThat(mergedDoc.getScore()).isEqualTo(0.86);
+        assertThat(mergedDoc.getMetadata().get("effectiveScore")).isEqualTo(0.86);
+        assertThat(mergedDoc.getMetadata().get("chunkIndex")).isEqualTo("2-3");
+    }
 }
 
