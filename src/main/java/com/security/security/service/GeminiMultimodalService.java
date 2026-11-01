@@ -7,6 +7,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.rendering.ImageType;
 import org.apache.pdfbox.rendering.PDFRenderer;
+import org.apache.pdfbox.text.PDFTextStripper;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
@@ -200,8 +201,48 @@ public class GeminiMultimodalService {
      * Directly sends the PDF bytes to Gemini for native document conversion and extraction.
      */
     public String parsePdf(byte[] pdfBytes, Long documentId) throws IOException {
-        log.info("[GeminiMultimodalService] Sending entire PDF directly to Gemini for extraction, docId={}", documentId);
-        return parseImage(pdfBytes, "application/pdf", documentId, 1);
+        log.info("[GeminiMultimodalService] Analyzing PDF for hybrid digital/scanned routing, docId={}", documentId);
+        try {
+            return parsePdfHybrid(pdfBytes, documentId);
+        } catch (Exception e) {
+            log.warn("[GeminiMultimodalService] Hybrid PDF parsing failed, falling back to direct VLM: {}", e.getMessage());
+            return parseImage(pdfBytes, "application/pdf", documentId, 1);
+        }
+    }
+
+    /**
+     * Per-page PDF routing: digital pages are extracted directly via PDFTextStripper,
+     * scanned pages (chars < 10) are rendered at 144 DPI and sent to Gemini VLM OCR.
+     */
+    public String parsePdfHybrid(byte[] pdfBytes, Long documentId) throws IOException {
+        try (PDDocument doc = PDDocument.load(pdfBytes)) {
+            int numPages = doc.getNumberOfPages();
+            log.info("[GeminiMultimodalService] Hybrid routing for {} pages (docId={})", numPages, documentId);
+            PDFRenderer renderer = new PDFRenderer(doc);
+            PDFTextStripper stripper = new PDFTextStripper();
+            List<String> pageContents = new ArrayList<>(numPages);
+
+            for (int i = 0; i < numPages; i++) {
+                int pageNum = i + 1;
+                stripper.setStartPage(pageNum);
+                stripper.setEndPage(pageNum);
+                String text = stripper.getText(doc).trim();
+
+                if (text.length() < 10) {
+                    log.info("[GeminiMultimodalService] Page {}/{} has low text (chars={}), routing to Gemini VLM OCR", pageNum, numPages, text.length());
+                    BufferedImage bim = renderer.renderImageWithDPI(i, 144, ImageType.RGB);
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    ImageIO.write(bim, "jpeg", baos);
+                    byte[] pageBytes = baos.toByteArray();
+                    String ocrResult = parseImage(pageBytes, "image/jpeg", documentId, pageNum);
+                    pageContents.add(ocrResult != null ? ocrResult.trim() : "");
+                } else {
+                    log.debug("[GeminiMultimodalService] Page {}/{} is digital text (chars={})", pageNum, numPages, text.length());
+                    pageContents.add(text);
+                }
+            }
+            return String.join("\n\n", pageContents);
+        }
     }
 
     /**

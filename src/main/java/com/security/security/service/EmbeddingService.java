@@ -384,6 +384,44 @@ public class EmbeddingService {
                     .charCount(chunkText.length())
                     .build());
 
+            // Index inline images as child IMAGE_CAPTION chunks linked via parentId
+            java.util.regex.Matcher imgMatcher = java.util.regex.Pattern.compile("!\\[([^\\]]*)\\]\\(image://([a-fA-F0-9\\-]+)(?:\\s+\"[^\"]*\")?\\)").matcher(cr.text());
+            int imgCounter = 0;
+            while (imgMatcher.find()) {
+                String caption = imgMatcher.group(1).trim();
+                String imageUuid = imgMatcher.group(2).trim();
+                if (!caption.isBlank()) {
+                    String imgCaptionText = String.format("[Hình ảnh: %s] %s", caption, prefix);
+                    Map<String, Object> imgMeta = new HashMap<>(meta);
+                    imgMeta.put("chunkType", ChunkType.IMAGE_CAPTION.name());
+                    imgMeta.put("chunkTitle", caption);
+                    imgMeta.put("imageUuid", imageUuid);
+                    imgMeta.put("isImageChunk", true);
+                    if (dbParentId != null) {
+                        imgMeta.put("parentId", dbParentId.toString());
+                    }
+
+                    int subIdx = 1000 + i * 10 + (++imgCounter);
+                    imgMeta.put("chunkIndex", String.valueOf(subIdx));
+
+                    vBatch.add(new org.springframework.ai.document.Document(imgCaptionText, imgMeta));
+                    eBatch.add(Embedding.builder()
+                            .documentId(document.getId())
+                            .workspaceId(ScopeNormalizer.normalizeWorkspace(document.getWorkspaceId()))
+                            .parentId(dbParentId)
+                            .chunkIndex(subIdx)
+                            .chunkText(imgCaptionText)
+                            .chunkTitle(caption)
+                            .chunkType(ChunkType.IMAGE_CAPTION)
+                            .contextHeader(contextHeader)
+                            .sectionPath(contextHeader)
+                            .tokenCount(semanticMarkdownChunker.estimateTokens(imgCaptionText))
+                            .charCount(imgCaptionText.length())
+                            .build());
+                    log.info("[EmbeddingService] Created IMAGE_CAPTION child chunk for image uuid={}, parentId={}", imageUuid, dbParentId);
+                }
+            }
+
             if (vBatch.size() >= batchSize) {
                 vectorStore.add(new ArrayList<>(vBatch));
                 embeddingRepository.saveAll(new ArrayList<>(eBatch));
