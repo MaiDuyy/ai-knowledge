@@ -39,18 +39,18 @@ public class Message {
     private String speakerName;
 
     @Enumerated(EnumType.STRING)
-    @Column(name = "input_mode", nullable = false, length = 20)
+    @Column(name = "input_mode", nullable = false, length = 20, columnDefinition = "varchar(20) default 'TEXT'")
     @Builder.Default
     private MessageInputMode inputMode = MessageInputMode.TEXT;
 
-    @Column(name = "display_content", nullable = false, columnDefinition = "TEXT")
+    @Column(name = "display_content", nullable = false, columnDefinition = "TEXT default ''")
     private String displayContent;
 
     @Column(name = "speech_content", columnDefinition = "TEXT")
     private String speechContent;
 
     @Enumerated(EnumType.STRING)
-    @Column(nullable = false, length = 20)
+    @Column(nullable = false, length = 20, columnDefinition = "varchar(20) default 'COMPLETED'")
     @Builder.Default
     private MessageStatus status = MessageStatus.COMPLETED;
 

@@ -34,16 +34,16 @@ public class Conversation {
     private String workspaceId;
 
     @Enumerated(EnumType.STRING)
-    @Column(nullable = false, length = 20)
+    @Column(nullable = false, length = 20, columnDefinition = "varchar(20) default 'PERSONAL'")
     @Builder.Default
     private ConversationScope scope = ConversationScope.PERSONAL;
 
     @Enumerated(EnumType.STRING)
-    @Column(nullable = false, length = 20)
+    @Column(nullable = false, length = 20, columnDefinition = "varchar(20) default 'ACTIVE'")
     @Builder.Default
     private ConversationStatus status = ConversationStatus.ACTIVE;
 
-    @Column(name = "created_by", nullable = false)
+    @Column(name = "created_by", nullable = false, columnDefinition = "varchar(255) default 'system'")
     private String createdBy;
 
     @Column
