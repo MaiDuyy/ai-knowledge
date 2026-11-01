@@ -112,27 +112,30 @@ public class PostgresStorageEngine implements KnowledgeStorageEngine {
         }
 
         List<StorageSearchHit> hits = new ArrayList<>();
-        for (Long docId : accessibleDocs.keySet()) {
-            List<Embedding> embeddings = embeddingRepository.findByDocumentId(docId);
+        // Batch load all embeddings for accessible documents in a single SQL query (eliminates N+1)
+        List<Embedding> embeddings = embeddingRepository.findByDocumentIdIn(accessibleDocs.keySet());
+        for (Embedding emb : embeddings) {
+            Long docId = emb.getDocumentId();
             Document doc = accessibleDocs.get(docId);
-            for (Embedding emb : embeddings) {
-                List<Double> vector = VectorMath.parseEmbeddingJson(emb.getEmbedding());
-                double score = VectorMath.cosineSimilarity(queryEmbedding, vector);
-                hits.add(StorageSearchHit.builder()
-                        .documentId(docId)
-                        .chunkIndex(emb.getChunkIndex())
-                        .chunkTitle(emb.getChunkTitle())
-                        .text(emb.getChunkText())
-                        .score(score)
-                        .tokenCount(emb.getTokenCount())
-                        .metadata(Map.of(
-                                "workspaceId", ScopeNormalizer.normalizeWorkspace(doc.getWorkspaceId()),
-                                "departmentId", ScopeNormalizer.normalizeDepartment(doc.getDepartmentId()),
-                                "allowedRoles", doc.getAllowedRoles() != null ? doc.getAllowedRoles() : "ALL",
-                                "engine", "POSTGRES"
-                        ))
-                        .build());
+            if (doc == null) {
+                continue;
             }
+            List<Double> vector = VectorMath.parseEmbeddingJson(emb.getEmbedding());
+            double score = VectorMath.cosineSimilarity(queryEmbedding, vector);
+            hits.add(StorageSearchHit.builder()
+                    .documentId(docId)
+                    .chunkIndex(emb.getChunkIndex())
+                    .chunkTitle(emb.getChunkTitle())
+                    .text(emb.getChunkText())
+                    .score(score)
+                    .tokenCount(emb.getTokenCount())
+                    .metadata(Map.of(
+                            "workspaceId", ScopeNormalizer.normalizeWorkspace(doc.getWorkspaceId()),
+                            "departmentId", ScopeNormalizer.normalizeDepartment(doc.getDepartmentId()),
+                            "allowedRoles", doc.getAllowedRoles() != null ? doc.getAllowedRoles() : "ALL",
+                            "engine", "POSTGRES"
+                    ))
+                    .build());
         }
 
         return hits.stream()

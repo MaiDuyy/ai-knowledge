@@ -16,16 +16,34 @@ public class SearchIndexInitializer {
 
     @PostConstruct
     public void createSearchIndexes() {
+        // Run unaccent setup immediately if possible, or fallback safely
+        try {
+            initUnaccentFunction();
+        } catch (Exception e) {
+            log.warn("[SearchIndexInitializer] Pre-init of unaccent function deferred to background: {}", e.getMessage());
+        }
+
         CompletableFuture.runAsync(() -> {
             try {
                 // Sleep for 5 seconds to allow Hibernate startup schema updates and transactions to complete
                 Thread.sleep(5000);
                 log.info("[SearchIndexInitializer] Creating/verifying indexes in background...");
 
+                initUnaccentFunction();
+
                 jdbcTemplate.execute("""
                     CREATE INDEX IF NOT EXISTS idx_embeddings_chunk_text_fts
                         ON embeddings USING GIN (to_tsvector('simple', chunk_text))
                 """);
+
+                try {
+                    jdbcTemplate.execute("""
+                        CREATE INDEX IF NOT EXISTS idx_embeddings_chunk_text_unaccent_fts
+                            ON embeddings USING GIN (to_tsvector('simple', immutable_unaccent(chunk_text)))
+                    """);
+                } catch (Exception e) {
+                    log.warn("[SearchIndexInitializer] Could not create unaccent GIN index: {}", e.getMessage());
+                }
 
                 jdbcTemplate.execute("""
                     CREATE INDEX IF NOT EXISTS idx_embeddings_ws_chunk_type
@@ -45,5 +63,30 @@ public class SearchIndexInitializer {
                 log.warn("[SearchIndexInitializer] Could not create indexes in background (table may not exist yet): {}", e.getMessage());
             }
         });
+    }
+
+    private void initUnaccentFunction() {
+        try {
+            jdbcTemplate.execute("CREATE EXTENSION IF NOT EXISTS unaccent");
+            jdbcTemplate.execute("""
+                CREATE OR REPLACE FUNCTION immutable_unaccent(text)
+                RETURNS text AS $$
+                    SELECT public.unaccent($1)
+                $$ LANGUAGE sql IMMUTABLE PARALLEL SAFE;
+            """);
+            log.info("[SearchIndexInitializer] Initialized PostgreSQL unaccent and immutable_unaccent function");
+        } catch (Exception e) {
+            log.warn("[SearchIndexInitializer] unaccent extension unavailable ({}), installing fallback identity function", e.getMessage());
+            try {
+                jdbcTemplate.execute("""
+                    CREATE OR REPLACE FUNCTION immutable_unaccent(text)
+                    RETURNS text AS $$
+                        SELECT $1
+                    $$ LANGUAGE sql IMMUTABLE PARALLEL SAFE;
+                """);
+            } catch (Exception ex) {
+                log.warn("[SearchIndexInitializer] Could not create fallback immutable_unaccent: {}", ex.getMessage());
+            }
+        }
     }
 }

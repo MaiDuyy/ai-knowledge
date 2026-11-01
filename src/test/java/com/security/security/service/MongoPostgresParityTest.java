@@ -102,7 +102,7 @@ class MongoPostgresParityTest {
                 .build();
 
         when(postgresDocRepo.findAll()).thenReturn(List.of(pgDoc));
-        when(postgresEmbRepo.findByDocumentId(10L)).thenReturn(List.of(pgEmb));
+        when(postgresEmbRepo.findByDocumentIdIn(any())).thenReturn(List.of(pgEmb));
 
         List<StorageSearchHit> pgHits = postgresStorageEngine.similaritySearch("security", queryVector, 5, adminContext);
 

@@ -9,6 +9,7 @@ import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.Collection;
 import java.util.List;
 
 @Repository
@@ -23,6 +24,8 @@ public interface EmbeddingRepository extends JpaRepository<Embedding, Long> {
 
     List<Embedding> findByDocumentId(Long documentId);
 
+    List<Embedding> findByDocumentIdIn(Collection<Long> documentIds);
+
     List<Embedding> findByDocumentIdAndChunkType(Long documentId, ChunkType chunkType);
 
     @Query("SELECT e FROM Embedding e WHERE e.documentId = :documentId AND e.chunkType IN :types ORDER BY e.chunkIndex")
@@ -31,9 +34,15 @@ public interface EmbeddingRepository extends JpaRepository<Embedding, Long> {
     @Query(value = """
         SELECT * FROM embeddings
         WHERE workspace_id = :workspaceId
-          AND chunk_type = 'TEXT'
-          AND to_tsvector('simple', chunk_text) @@ plainto_tsquery('simple', :query)
-        ORDER BY ts_rank(to_tsvector('simple', chunk_text), plainto_tsquery('simple', :query)) DESC
+          AND chunk_type IN ('TEXT', 'FAQ', 'IMAGE_OCR', 'IMAGE_CAPTION')
+          AND (
+              to_tsvector('simple', chunk_text) @@ plainto_tsquery('simple', :query)
+              OR to_tsvector('simple', immutable_unaccent(chunk_text)) @@ plainto_tsquery('simple', immutable_unaccent(:query))
+          )
+        ORDER BY GREATEST(
+            ts_rank_cd(to_tsvector('simple', chunk_text), plainto_tsquery('simple', :query), 32),
+            ts_rank_cd(to_tsvector('simple', immutable_unaccent(chunk_text)), plainto_tsquery('simple', immutable_unaccent(:query)), 32)
+        ) DESC
         LIMIT :limit
         """, nativeQuery = true)
     List<Embedding> keywordSearch(
@@ -45,9 +54,15 @@ public interface EmbeddingRepository extends JpaRepository<Embedding, Long> {
     @Query(value = """
         SELECT * FROM embeddings
         WHERE document_id = :documentId
-          AND chunk_type = 'TEXT'
-          AND to_tsvector('simple', chunk_text) @@ plainto_tsquery('simple', :query)
-        ORDER BY ts_rank(to_tsvector('simple', chunk_text), plainto_tsquery('simple', :query)) DESC
+          AND chunk_type IN ('TEXT', 'FAQ', 'IMAGE_OCR', 'IMAGE_CAPTION')
+          AND (
+              to_tsvector('simple', chunk_text) @@ plainto_tsquery('simple', :query)
+              OR to_tsvector('simple', immutable_unaccent(chunk_text)) @@ plainto_tsquery('simple', immutable_unaccent(:query))
+          )
+        ORDER BY GREATEST(
+            ts_rank_cd(to_tsvector('simple', chunk_text), plainto_tsquery('simple', :query), 32),
+            ts_rank_cd(to_tsvector('simple', immutable_unaccent(chunk_text)), plainto_tsquery('simple', immutable_unaccent(:query)), 32)
+        ) DESC
         LIMIT :limit
         """, nativeQuery = true)
     List<Embedding> keywordSearchInDocument(
@@ -71,4 +86,3 @@ public interface EmbeddingRepository extends JpaRepository<Embedding, Long> {
     @Query(value = "UPDATE vector_store SET metadata = CAST(metadata AS jsonb) || CAST(:metadataJson AS jsonb) WHERE metadata->>'wikiPageId' = :wikiPageId", nativeQuery = true)
     int updateWikiVectorMetadata(@Param("wikiPageId") String wikiPageId, @Param("metadataJson") String metadataJson);
 }
-
