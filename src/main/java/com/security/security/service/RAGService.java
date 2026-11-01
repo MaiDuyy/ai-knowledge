@@ -94,8 +94,13 @@ public class RAGService {
     public RAGResponseDTO performRAGQuery(RAGQueryPayload payload) {
         log.info("Performing permission-aware RAG query for user: {}", payload.getUserId());
 
-        // Rewrite follow-up questions into standalone queries using conversation history
-        String effectiveQuery = rewriteQueryWithContext(payload.getQuery(), payload.getConversationId());
+        // Fast-path intent detection & query understanding
+        QueryUnderstandingResult qu = understandQuery(payload.getQuery(), payload.getConversationId());
+        if (qu.intent() == QueryIntent.GREETING || qu.intent() == QueryIntent.CHITCHAT) {
+            log.info("[RAG] Fast-path short-circuit for intent={}", qu.intent());
+            return buildDirectIntentResponse(qu.intent(), payload.getQuery());
+        }
+        String effectiveQuery = qu.effectiveQuery();
 
         int maxResults = payload.getOptions() != null ? payload.getOptions().getMaxResults() : topK;
         double minScore = payload.getOptions() != null ? payload.getOptions().getMinScore() : similarityThreshold;
@@ -210,9 +215,18 @@ public class RAGService {
                         Flux.just("Hệ thống chưa có tài liệu nội bộ nào được upload."), List.of());
             }
 
-            // 2. Rewrite follow-up questions into standalone queries using conversation history
-            // effectiveQuestion is used for search + LLM; original question is saved to DB
-            String effectiveQuestion = rewriteQueryWithContext(question, conversationId);
+            // 2. Fast-path intent detection & query understanding
+            QueryUnderstandingResult qu = understandQuery(question, conversationId);
+            if (qu.intent() == QueryIntent.GREETING || qu.intent() == QueryIntent.CHITCHAT) {
+                log.info("[RAG stream] Fast-path short-circuit for intent={}", qu.intent());
+                RAGResponseDTO directResp = buildDirectIntentResponse(qu.intent(), question);
+                String json = directResp.getAnswer();
+                if (persistConversation) {
+                    conversationService.saveMessage(conversationId, "assistant", json, null, 10);
+                }
+                return new MeetingAnswerStream(Flux.just(json), Collections.emptyList());
+            }
+            String effectiveQuestion = qu.effectiveQuery();
 
             // 3. Hybrid Search & Graph Context Expansion
             List<org.springframework.ai.document.Document> relevantDocs = executeHybridSearchAndExpansion(
@@ -553,32 +567,112 @@ public class RAGService {
                 .build();
     }
 
-    // ── Query rewriting ───────────────────────────────────────────────────────
+    // ── Query Understanding & Fast-Path ──────────────────────────────────────
 
-    /**
-     * Rewrite a follow-up question into a standalone query using recent conversation history.
-     * Returns the original question unchanged if there is no history or rewriting fails.
-     */
-    private String rewriteQueryWithContext(String originalQuery, Long conversationId) {
-        if (conversationId == null) return originalQuery;
+    public record QueryUnderstandingResult(
+            String effectiveQuery,
+            QueryIntent intent,
+            boolean fastPath
+    ) {}
+
+    public QueryIntent detectFastPathIntent(String query) {
+        if (query == null || query.isBlank()) return null;
+        String normalized = query.trim().toLowerCase();
+        normalized = normalized.replaceAll("[\\.,!?:~]+$", "").strip();
+        if (normalized.length() > 60) return null;
+
+        if (normalized.matches("^(xin\\s+chào|chào|hello|hi|hey|good\\s+(morning|afternoon|evening)|alô|alo)\\b.*$")) {
+            return QueryIntent.GREETING;
+        }
+        if (normalized.matches("^(cảm\\s+ơn|thanks|thank\\s+you)\\b.*$")) {
+            return QueryIntent.CHITCHAT;
+        }
+        if (normalized.matches(".*(bạn\\s+là\\s+ai|mày\\s+là\\s+ai|who\\s+are\\s+you|giới\\s+thiệu\\s+(về\\s+)?(bản\\s+thân|bạn)|bạn\\s+(làm\\s+được|có\\s+thể\\s+làm)\\s+gì|what\\s+can\\s+you\\s+do).*")) {
+            return QueryIntent.CHITCHAT;
+        }
+        return null;
+    }
+
+    public QueryIntent classifyIntentHeuristically(String query) {
+        if (query == null || query.isBlank()) return QueryIntent.FACTUAL_RAG;
+        String lower = query.toLowerCase();
+        if (lower.matches(".*(tóm\\s+tắt|tổng\\s+hợp|tổng\\s+quan|toàn\\s+bộ|sơ\\s+lược|summar(y|ize)|overview).*")) {
+            return QueryIntent.SUMMARIZATION;
+        }
+        if (lower.matches(".*(so\\s+sánh|khác\\s+nhau|khác\\s+gì|điểm\\s+khác|compar(e|ison)|versus|\\bvs\\b).*")) {
+            return QueryIntent.COMPARISON;
+        }
+        if (lower.matches(".*(lỗi|sửa\\s+lỗi|khắc\\s+phục|không\\s+hoạt\\s+động|troubleshoot|debug|fix|error|issue|failed|bị\\s+hỏng).*")) {
+            return QueryIntent.TROUBLESHOOTING;
+        }
+        return QueryIntent.FACTUAL_RAG;
+    }
+
+    public QueryUnderstandingResult salvageStructuredQueryOutput(String rawJson, String originalQuery) {
+        if (rawJson == null || rawJson.isBlank()) {
+            return new QueryUnderstandingResult(originalQuery, classifyIntentHeuristically(originalQuery), false);
+        }
+        String rewriteQuery = null;
+        String intentStr = null;
+
+        try {
+            JsonNode node = objectMapper.readTree(rawJson);
+            if (node.has("rewriteQuery") && !node.get("rewriteQuery").asText().isBlank()) {
+                rewriteQuery = node.get("rewriteQuery").asText().strip();
+            }
+            if (node.has("intent") && !node.get("intent").asText().isBlank()) {
+                intentStr = node.get("intent").asText().strip();
+            }
+        } catch (Exception ignored) {
+            // Fallback to regex salvage if truncated JSON or syntax error
+        }
+
+        if (rewriteQuery == null) {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"rewriteQuery\"\\s*:\\s*\"([^\"\\r\\n]+)").matcher(rawJson);
+            if (m.find()) {
+                rewriteQuery = m.group(1).replaceAll("\"$", "").strip();
+            }
+        }
+        if (intentStr == null) {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"intent\"\\s*:\\s*\"?([A-Za-z_]+)\"?").matcher(rawJson);
+            if (m.find()) {
+                intentStr = m.group(1).strip();
+            }
+        }
+
+        String finalQuery = (rewriteQuery != null && !rewriteQuery.isBlank()) ? rewriteQuery : originalQuery;
+        QueryIntent finalIntent = intentStr != null ? QueryIntent.fromString(intentStr) : classifyIntentHeuristically(finalQuery);
+        return new QueryUnderstandingResult(finalQuery, finalIntent, false);
+    }
+
+    public QueryUnderstandingResult understandQuery(String originalQuery, Long conversationId) {
+        if (originalQuery == null || originalQuery.isBlank()) {
+            return new QueryUnderstandingResult("", QueryIntent.FACTUAL_RAG, false);
+        }
+        QueryIntent fastPath = detectFastPathIntent(originalQuery);
+        if (fastPath != null) {
+            return new QueryUnderstandingResult(originalQuery, fastPath, true);
+        }
+
+        if (conversationId == null) {
+            return new QueryUnderstandingResult(originalQuery, classifyIntentHeuristically(originalQuery), false);
+        }
 
         List<com.security.security.entity.Message> history = new ArrayList<>(
                 conversationService.getRecentMessages(conversationId, 6));
-        // Meeting voice persists the final transcript before RAG. Do not rewrite a
-        // question using the same current-turn transcript as prior context.
         if (!history.isEmpty()
                 && "user".equals(history.getFirst().getRole())
                 && originalQuery.equals(history.getFirst().getContent())) {
             history.removeFirst();
         }
-        // Need at least one prior exchange (user + assistant) before rewriting makes sense
-        if (history.size() < 2) return originalQuery;
+        if (history.size() < 2) {
+            return new QueryUnderstandingResult(originalQuery, classifyIntentHeuristically(originalQuery), false);
+        }
 
         StringBuilder historyStr = new StringBuilder();
         for (com.security.security.entity.Message msg : history) {
             String role = "user".equals(msg.getRole()) ? "User" : "Assistant";
             String content = msg.getContent();
-            // Assistant messages are JSON — extract only the "summary" field for concise context
             if ("assistant".equals(msg.getRole())) {
                 try {
                     JsonNode node = objectMapper.readTree(content);
@@ -594,34 +688,91 @@ public class RAGService {
         }
 
         String prompt = """
-                Given the conversation history below, rewrite the follow-up question as a complete, \
-                standalone question that captures the full intent without needing the history context.
-                If the question is already self-contained, return it unchanged.
-                Return ONLY the rewritten question — no explanation, no quotes.
+                Given the conversation history and the user's latest follow-up question:
+                1. Classify the user's intent into ONE of: FACTUAL_RAG, SUMMARIZATION, COMPARISON, TROUBLESHOOTING, CHITCHAT, GREETING.
+                2. Rewrite the follow-up question as a complete, standalone question that captures full intent without needing the conversation history (resolving pronouns like "nó", "đó", "cái này", "họ", "he", "she", "it", etc.).
+                If the question is already self-contained, keep it unchanged.
+
+                Return ONLY a valid JSON object in this exact format:
+                {"rewriteQuery": "<standalone question>", "intent": "<INTENT>"}
 
                 Conversation history:
                 %s
                 Follow-up question: %s
-                Standalone question:""".formatted(historyStr, originalQuery);
+                JSON:""".formatted(historyStr, originalQuery);
 
         try {
-            String rewritten = chatClient.prompt()
+            String response = chatClient.prompt()
                     .user(prompt)
                     .options(GoogleGenAiChatOptions.builder().temperature(0.0).build())
                     .call()
                     .content();
 
-            if (rewritten == null || rewritten.isBlank()) return originalQuery;
-
-            String cleaned = rewritten.strip().replaceAll("^[\"']|[\"']$", "").strip();
-            if (!cleaned.isEmpty() && !cleaned.equals(originalQuery)) {
-                log.info("[QueryRewrite] '{}' → '{}'", originalQuery, cleaned);
+            QueryUnderstandingResult result = salvageStructuredQueryOutput(response, originalQuery);
+            if (!result.effectiveQuery().equals(originalQuery)) {
+                log.info("[QueryUnderstand] '{}' → '{}' (intent={})", originalQuery, result.effectiveQuery(), result.intent());
             }
-            return cleaned.isEmpty() ? originalQuery : cleaned;
+            return result;
         } catch (Exception e) {
-            log.warn("[QueryRewrite] Failed, using original query. Error: {}", e.getMessage());
-            return originalQuery;
+            log.warn("[QueryUnderstand] LLM call failed, falling back to heuristic. Error: {}", e.getMessage());
+            return new QueryUnderstandingResult(originalQuery, classifyIntentHeuristically(originalQuery), false);
         }
+    }
+
+    public String rewriteQueryWithContext(String originalQuery, Long conversationId) {
+        return understandQuery(originalQuery, conversationId).effectiveQuery();
+    }
+
+    public RAGResponseDTO buildDirectIntentResponse(QueryIntent intent, String query) {
+        Map<String, Object> meta = new HashMap<>();
+        meta.put("intent", intent.name());
+        meta.put("fast_path", true);
+
+        String summary;
+        List<String> details;
+        List<String> followUps;
+
+        if (intent == QueryIntent.GREETING) {
+            summary = "Xin chào! Tôi là trợ lý AI quản lý tri thức và tài liệu nội bộ.";
+            details = List.of(
+                "Tôi có thể hỗ trợ bạn tra cứu thông tin trong các tài liệu nội bộ, chính sách, hướng dẫn kỹ thuật và hệ thống Wiki.",
+                "Hãy đặt câu hỏi hoặc yêu cầu tóm tắt về bất kỳ chủ đề nào bạn cần tìm hiểu!"
+            );
+            followUps = List.of(
+                "Quy trình onboarding nhân viên mới",
+                "Chính sách bảo mật thông tin nội bộ",
+                "Hướng dẫn cấp quyền truy cập hệ thống"
+            );
+        } else {
+            summary = "Rất vui được hỗ trợ bạn!";
+            details = List.of(
+                "Nếu bạn có thêm câu hỏi nào về tài liệu hoặc quy trình nội bộ, hãy cứ hỏi tôi nhé!"
+            );
+            followUps = Collections.emptyList();
+        }
+
+        String answerJson;
+        try {
+            Map<String, Object> map = new LinkedHashMap<>();
+            map.put("summary", summary);
+            map.put("details", details);
+            map.put("sources", Collections.emptyList());
+            map.put("confidence", "HIGH");
+            map.put("confidenceScore", 1.0);
+            map.put("suggestedFollowUps", followUps);
+            answerJson = objectMapper.writeValueAsString(map);
+        } catch (Exception e) {
+            answerJson = "{\"summary\":\"" + summary + "\",\"details\":[],\"sources\":[],\"confidence\":\"HIGH\",\"confidenceScore\":1.0,\"suggestedFollowUps\":[]}";
+        }
+
+        return RAGResponseDTO.builder()
+                .answer(answerJson)
+                .sources(Collections.emptyList())
+                .metadata(meta)
+                .confidence("HIGH")
+                .confidenceScore(1.0)
+                .suggestedFollowUps(followUps)
+                .build();
     }
 
     private String formatFilter(org.springframework.ai.vectorstore.filter.FilterExpressionBuilder.Op op) {
@@ -1316,6 +1467,55 @@ public class RAGService {
             blendedDocs.add(docMap.get(id));
         }
 
+        // Zero-LLM Heuristic Query Expansion if results are scarce (< max(2, maxResults / 2))
+        int minExpected = Math.max(2, maxResults / 2);
+        if (blendedDocs.size() < minExpected) {
+            List<String> subQueries = expandQueryHeuristically(query);
+            if (!subQueries.isEmpty()) {
+                log.info("[RAGService] Heuristic query expansion triggered for query='{}'. Sub-queries: {}", query, subQueries);
+                String kwWorkspaceId = permissions != null ? ScopeNormalizer.normalizeWorkspace(permissions.getWorkspaceId()) : "default-workspace";
+                for (String subQuery : subQueries) {
+                    try {
+                        if (keywordSearchService != null) {
+                            List<com.security.security.entity.Embedding> extraChunks = keywordSearchService.search(subQuery, kwWorkspaceId, maxResults);
+                            for (int i = 0; i < extraChunks.size(); i++) {
+                                com.security.security.entity.Embedding emb = extraChunks.get(i);
+                                String id = "chunk-" + emb.getDocumentId() + "-" + emb.getChunkIndex();
+                                if (!docMap.containsKey(id)) {
+                                    double score = (0.5 * 0.8) / (60.0 + (i + 1));
+                                    rrfScores.put(id, score);
+                                    Map<String, Object> meta = new HashMap<>();
+                                    meta.put("documentId", emb.getDocumentId().toString());
+                                    meta.put("chunkIndex", String.valueOf(emb.getChunkIndex()));
+                                    meta.put("chunkTitle", emb.getChunkTitle());
+                                    meta.put("workspaceId", emb.getWorkspaceId());
+                                    if (emb.getContextHeader() != null) meta.put("contextHeader", emb.getContextHeader());
+                                    if (emb.getChunkType() != null) meta.put("chunkType", emb.getChunkType().name());
+                                    if (emb.getParentId() != null) meta.put("parentId", emb.getParentId().toString());
+                                    meta.put("effectiveScore", score);
+                                    meta.put("matchType", "KEYWORD_EXPANDED");
+                                    docMap.put(id, new org.springframework.ai.document.Document(emb.getChunkText(), meta));
+                                }
+                            }
+                        }
+                    } catch (Exception e) {
+                        log.warn("[RAGService] Heuristic expansion chunk search failed for subQuery='{}': {}", subQuery, e.getMessage());
+                    }
+                }
+                sortedIds = rrfScores.entrySet().stream()
+                    .sorted(Map.Entry.<String, Double>comparingByValue().reversed())
+                    .map(Map.Entry::getKey)
+                    .collect(Collectors.toList());
+                blendedDocs.clear();
+                for (int i = 0; i < Math.min(maxResults, sortedIds.size()); i++) {
+                    String id = sortedIds.get(i);
+                    if (docMap.containsKey(id)) {
+                        blendedDocs.add(docMap.get(id));
+                    }
+                }
+            }
+        }
+
         // Parent-Child Context Expansion
         List<org.springframework.ai.document.Document> expandedParentChildDocs = expandParentChildContext(blendedDocs);
 
@@ -1520,5 +1720,38 @@ public class RAGService {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    /**
+     * Zero-LLM heuristic query expansion extracting quoted phrases and conjunction-split keywords.
+     */
+    public List<String> expandQueryHeuristically(String query) {
+        if (query == null || query.isBlank()) return Collections.emptyList();
+        List<String> subQueries = new ArrayList<>();
+
+        // 1. Extract quoted terms
+        java.util.regex.Matcher quoteMatcher = java.util.regex.Pattern.compile("\"([^\"]+)\"").matcher(query);
+        while (quoteMatcher.find()) {
+            String quoted = quoteMatcher.group(1).trim();
+            if (quoted.length() >= 3 && !subQueries.contains(quoted)) {
+                subQueries.add(quoted);
+            }
+        }
+
+        // 2. Remove filler and question phrases
+        String cleaned = query.replaceAll("(?Ui)\\b(làm\\s+thế\\s+nào|làm\\s+sao|như\\s+thế\\s+nào|là\\s+gì|là\\s+sao|tại\\s+sao|vì\\s+sao|cho\\s+tôi\\s+hỏi|cho\\s+mình\\s+hỏi|hướng\\s+dẫn|cách\\s+thức|how\\s+to|what\\s+is|why|explain)\\b", " ");
+        cleaned = cleaned.replaceAll("[\"'\u201c\u201d?.,!]", " ");
+
+        // 3. Split by conjunctions
+        String[] parts = cleaned.split("(?Ui)\\s+(và|hoặc|hay|cùng\\s+với|and|or)\\s+|[,;]+");
+        for (String part : parts) {
+            String trimmed = part.trim().replaceAll("\\s+", " ");
+            if (trimmed.length() >= 3 && !subQueries.contains(trimmed) && !trimmed.equalsIgnoreCase(query.trim())) {
+                subQueries.add(trimmed);
+            }
+            if (subQueries.size() >= 3) break;
+        }
+
+        return subQueries.stream().limit(3).collect(Collectors.toList());
     }
 }
