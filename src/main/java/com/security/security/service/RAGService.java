@@ -31,6 +31,8 @@ import java.util.Set;
 import java.util.HashSet;
 import java.util.Optional;
 import java.util.stream.Collectors;
+import java.util.LinkedHashMap;
+import com.security.security.entity.enumeration.ChunkType;
 import com.security.security.entity.WikiPage;
 import com.security.security.entity.WikiLink;
 import com.security.security.repository.WikiPageRepository;
@@ -486,11 +488,22 @@ public class RAGService {
     private ConfidenceResult computeConfidence(List<org.springframework.ai.document.Document> docs) {
         if (docs.isEmpty()) return new ConfidenceResult("NONE", 0.0);
 
-        double maxScore = docs.stream()
-                .mapToDouble(d -> d.getScore() != null ? d.getScore() : 0.0)
+        List<org.springframework.ai.document.Document> directDocs = docs.stream()
+                .filter(d -> {
+                    Map<String, Object> m = d.getMetadata();
+                    if (m == null) return true;
+                    return !"wiki-graph-extension".equals(m.get("type"))
+                            && !"wiki-graph-extension".equals(m.get("matchType"));
+                })
+                .toList();
+
+        List<org.springframework.ai.document.Document> targetDocs = directDocs.isEmpty() ? docs : directDocs;
+
+        double maxScore = targetDocs.stream()
+                .mapToDouble(this::extractEffectiveScore)
                 .max().orElse(0.0);
-        double avgScore = docs.stream()
-                .mapToDouble(d -> d.getScore() != null ? d.getScore() : 0.0)
+        double avgScore = targetDocs.stream()
+                .mapToDouble(this::extractEffectiveScore)
                 .average().orElse(0.0);
 
         // Blend max (70%) + avg (30%) to reduce outlier bias
@@ -498,11 +511,21 @@ public class RAGService {
         double rounded = Math.round(blended * 1000.0) / 1000.0;
 
         String level;
-        if (blended >= CONFIDENCE_HIGH && docs.size() >= 2) level = "HIGH";
-        else if (blended >= CONFIDENCE_MEDIUM)              level = "MEDIUM";
-        else                                                level = "LOW";
+        if (blended >= CONFIDENCE_HIGH && targetDocs.size() >= 2) level = "HIGH";
+        else if (blended >= CONFIDENCE_MEDIUM)                    level = "MEDIUM";
+        else                                                      level = "LOW";
 
         return new ConfidenceResult(level, rounded);
+    }
+
+    private double extractEffectiveScore(org.springframework.ai.document.Document doc) {
+        if (doc == null) return 0.0;
+        if (doc.getMetadata() != null && doc.getMetadata().containsKey("effectiveScore")) {
+            Object s = doc.getMetadata().get("effectiveScore");
+            if (s instanceof Number n) return n.doubleValue();
+            try { return Double.parseDouble(s.toString()); } catch (Exception ignored) {}
+        }
+        return doc.getScore() != null ? doc.getScore() : 0.0;
     }
 
     /**
@@ -1159,20 +1182,31 @@ public class RAGService {
             log.error("Keyword search failed", e);
         }
 
-        // 3. RRF Blending
+        // 3. RRF Blending with Score Preservation
         Map<String, Double> rrfScores = new HashMap<>();
         Map<String, org.springframework.ai.document.Document> docMap = new HashMap<>();
+        Map<String, Double> vectorScores = new HashMap<>();
+        Map<String, Double> keywordScores = new HashMap<>();
+        Map<String, String> matchTypes = new HashMap<>();
 
         // Process Vector results
         for (int i = 0; i < vectorDocs.size(); i++) {
             org.springframework.ai.document.Document doc = vectorDocs.get(i);
-            String id = doc.getMetadata().containsKey("wikiPageId")
-                ? "wiki-" + doc.getMetadata().get("wikiPageId").toString()
-                : "doc-" + doc.getId();
-            
+            String id;
+            if (doc.getMetadata().containsKey("wikiPageId")) {
+                id = "wiki-" + doc.getMetadata().get("wikiPageId").toString();
+            } else if (doc.getMetadata().containsKey("documentId") && doc.getMetadata().containsKey("chunkIndex")) {
+                id = "chunk-" + doc.getMetadata().get("documentId").toString() + "-" + doc.getMetadata().get("chunkIndex").toString();
+            } else {
+                id = "doc-" + doc.getId();
+            }
+
             double score = 1.0 / (60.0 + (i + 1));
             rrfScores.put(id, rrfScores.getOrDefault(id, 0.0) + score);
             docMap.put(id, doc);
+            double vScore = doc.getScore() != null ? doc.getScore() : 0.0;
+            vectorScores.put(id, vScore);
+            matchTypes.put(id, doc.getMetadata().containsKey("wikiPageId") ? "WIKI" : "VECTOR");
         }
 
         // Process chunk-level keyword search results (tsvector on embeddings table)
@@ -1181,10 +1215,15 @@ public class RAGService {
             List<com.security.security.entity.Embedding> chunkKeywordResults = keywordSearchService.search(query, kwWorkspaceId, maxResults);
             for (int i = 0; i < chunkKeywordResults.size(); i++) {
                 com.security.security.entity.Embedding emb = chunkKeywordResults.get(i);
-                String id = "chunk-kw-" + emb.getDocumentId() + "-" + emb.getChunkIndex();
+                String id = "chunk-" + emb.getDocumentId() + "-" + emb.getChunkIndex();
                 double score = 0.5 / (60.0 + (i + 1));
                 rrfScores.put(id, rrfScores.getOrDefault(id, 0.0) + score);
-                if (!docMap.containsKey(id)) {
+                keywordScores.put(id, 1.0 / (i + 1.0));
+
+                if (docMap.containsKey(id)) {
+                    matchTypes.put(id, "HYBRID");
+                } else {
+                    matchTypes.put(id, "KEYWORD");
                     Map<String, Object> meta = new HashMap<>();
                     meta.put("documentId", emb.getDocumentId().toString());
                     meta.put("chunkIndex", String.valueOf(emb.getChunkIndex()));
@@ -1211,12 +1250,15 @@ public class RAGService {
         for (int i = 0; i < keywordPages.size(); i++) {
             WikiPage page = keywordPages.get(i);
             String id = "wiki-" + page.getId();
-            
+
             double score = 1.0 / (60.0 + (i + 1));
             rrfScores.put(id, rrfScores.getOrDefault(id, 0.0) + score);
-            
-            if (!docMap.containsKey(id)) {
-                // Map WikiPage to Document
+            keywordScores.put(id, 1.0 / (i + 1.0));
+
+            if (docMap.containsKey(id)) {
+                matchTypes.put(id, "HYBRID");
+            } else {
+                matchTypes.put(id, "WIKI");
                 Map<String, Object> meta = new HashMap<>();
                 meta.put("wikiPageId", page.getId().toString());
                 meta.put("workspaceId", ScopeNormalizer.normalizeWorkspace(page.getWorkspaceId()));
@@ -1234,6 +1276,32 @@ public class RAGService {
                 );
                 docMap.put(id, doc);
             }
+        }
+
+        // Normalize RRF scores and preserve effectiveScore on Document objects
+        double maxPossibleRrf = 1.5 / 61.0;
+        for (Map.Entry<String, org.springframework.ai.document.Document> entry : docMap.entrySet()) {
+            String id = entry.getKey();
+            org.springframework.ai.document.Document doc = entry.getValue();
+            double rrf = rrfScores.getOrDefault(id, 0.0);
+            double normalizedRrf = Math.min(1.0, rrf / maxPossibleRrf);
+            double vScore = vectorScores.getOrDefault(id, 0.0);
+            double effectiveScore = Math.max(vScore, normalizedRrf);
+
+            Map<String, Object> meta = new HashMap<>(doc.getMetadata());
+            meta.put("rrfScore", rrf);
+            meta.put("vectorScore", vScore);
+            meta.put("keywordScore", keywordScores.getOrDefault(id, 0.0));
+            meta.put("matchType", matchTypes.getOrDefault(id, "KEYWORD"));
+            meta.put("effectiveScore", effectiveScore);
+
+            org.springframework.ai.document.Document scoredDoc = org.springframework.ai.document.Document.builder()
+                    .id(doc.getId())
+                    .text(doc.getText())
+                    .metadata(meta)
+                    .score(effectiveScore)
+                    .build();
+            entry.setValue(scoredDoc);
         }
 
         // Sort by RRF score
@@ -1314,22 +1382,59 @@ public class RAGService {
 
     private List<org.springframework.ai.document.Document> expandParentChildContext(List<org.springframework.ai.document.Document> docs) {
         List<org.springframework.ai.document.Document> expanded = new ArrayList<>();
+        Map<Long, org.springframework.ai.document.Document> parentDocsById = new LinkedHashMap<>();
+        Map<Long, Double> parentMaxScoreById = new HashMap<>();
+
         for (org.springframework.ai.document.Document doc : docs) {
             Map<String, Object> meta = doc.getMetadata();
             if (meta != null && meta.containsKey("parentId")) {
                 try {
                     Long parentId = Long.parseLong(meta.get("parentId").toString());
+                    double childScore = extractEffectiveScore(doc);
+
+                    if (parentDocsById.containsKey(parentId)) {
+                        // Already expanded: deduplicate by parentId and update max score
+                        double currentMax = parentMaxScoreById.getOrDefault(parentId, 0.0);
+                        if (childScore > currentMax) {
+                            parentMaxScoreById.put(parentId, childScore);
+                            org.springframework.ai.document.Document existing = parentDocsById.get(parentId);
+                            Map<String, Object> updatedMeta = new HashMap<>(existing.getMetadata());
+                            updatedMeta.put("effectiveScore", childScore);
+                            org.springframework.ai.document.Document updated = org.springframework.ai.document.Document.builder()
+                                    .id(existing.getId())
+                                    .text(existing.getText())
+                                    .metadata(updatedMeta)
+                                    .score(childScore)
+                                    .build();
+                            parentDocsById.put(parentId, updated);
+                        }
+                        continue;
+                    }
+
                     Optional<com.security.security.entity.Embedding> parentOpt = embeddingRepository.findById(parentId);
                     if (parentOpt.isPresent()) {
                         String parentText = parentOpt.get().getChunkText();
-                        // Copy metadata but use the parent's full text
+                        // Copy metadata but use the parent's full text and update chunkType
                         Map<String, Object> newMeta = new HashMap<>(meta);
-                        // Also update chunkTitle to parent's title if helpful
+                        newMeta.put("chunkType", ChunkType.PARENT_TEXT.name());
+                        newMeta.put("expandedFromChild", true);
+                        newMeta.put("effectiveScore", childScore);
                         if (parentOpt.get().getChunkTitle() != null) {
                             newMeta.put("chunkTitle", parentOpt.get().getChunkTitle());
                         }
-                        expanded.add(new org.springframework.ai.document.Document(parentText, newMeta));
-                        log.info("[RAGService] Expanded child chunk to parent chunk (id={}) text size={}", parentId, parentText.length());
+
+                        org.springframework.ai.document.Document parentDoc = org.springframework.ai.document.Document.builder()
+                                .id(doc.getId())
+                                .text(parentText)
+                                .metadata(newMeta)
+                                .score(childScore)
+                                .build();
+
+                        parentDocsById.put(parentId, parentDoc);
+                        parentMaxScoreById.put(parentId, childScore);
+                        expanded.add(parentDoc);
+                        log.info("[RAGService] Expanded child chunk to parent chunk (id={}) text size={}, score={}",
+                                parentId, parentText.length(), childScore);
                         continue;
                     }
                 } catch (Exception e) {
@@ -1338,6 +1443,19 @@ public class RAGService {
             }
             expanded.add(doc);
         }
-        return expanded;
+
+        List<org.springframework.ai.document.Document> finalized = new ArrayList<>(expanded.size());
+        for (org.springframework.ai.document.Document d : expanded) {
+            Map<String, Object> m = d.getMetadata();
+            if (m != null && m.containsKey("parentId") && Boolean.TRUE.equals(m.get("expandedFromChild"))) {
+                try {
+                    Long pid = Long.parseLong(m.get("parentId").toString());
+                    finalized.add(parentDocsById.getOrDefault(pid, d));
+                    continue;
+                } catch (Exception ignored) {}
+            }
+            finalized.add(d);
+        }
+        return finalized;
     }
 }
