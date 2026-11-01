@@ -1,6 +1,7 @@
 package com.security.security.service;
 
 import com.security.security.dto.RAGResponseDTO;
+import com.security.security.util.ModelContextHandleCodec;
 import com.security.security.dtorequest.RAGQueryPayload;
 import com.security.security.entity.Document;
 import com.security.security.client.WorkspaceServiceClient;
@@ -129,7 +130,8 @@ public class RAGService {
         }
         // ─────────────────────────────────────────────────────────────────────
 
-        String context = formatContext(relevantDocs);
+        ModelContextHandleCodec.CodecSession session = ModelContextHandleCodec.createSession(relevantDocs);
+        String context = session.encodeContext();
         String systemPrompt = buildSystemPrompt(conf.level(), conf.score());
         String userPrompt = buildUserPrompt(effectiveQuery, context);
 
@@ -145,29 +147,13 @@ public class RAGService {
                 .chatResponse();
 
         String rawAnswer = cleanResponse(response.getResult().getOutput().getText());
+        String unmaskedAnswer = session.unmaskText(rawAnswer);
 
         // Parse suggestedFollowUps from the LLM JSON response
-        List<String> followUps = extractFollowUps(rawAnswer);
+        List<String> followUps = extractFollowUps(unmaskedAnswer);
 
-        List<RAGResponseDTO.SourceDTO> sources = relevantDocs.stream()
-                .map(doc -> {
-                    Map<String, Object> meta = doc.getMetadata();
-                    String fileName = meta.getOrDefault("fileName", "unknown").toString();
-                    String keywords = meta.getOrDefault("excerpt_terms", "").toString();
-                    String chunkTitle = meta.getOrDefault("chunkTitle", "").toString();
-                    String topic = !keywords.isBlank() ? keywords
-                            : !chunkTitle.isBlank() ? chunkTitle : fileName;
-                    String title = fileName + " > " + topic;
-
-                    return RAGResponseDTO.SourceDTO.builder()
-                            .documentId(meta.getOrDefault("documentId", "unknown").toString())
-                            .documentTitle(title)
-                            .chunkId(doc.getId())
-                            .content(doc.getText())
-                            .score(doc.getScore() != null ? doc.getScore() : 0.0)
-                            .build();
-                })
-                .collect(Collectors.toList());
+        // Resolve verified sources using CodecSession
+        List<RAGResponseDTO.SourceDTO> sources = session.resolveVerifiedSources(rawAnswer, relevantDocs);
 
         Map<String, Object> metadata = new HashMap<>();
         if (partialResults[0]) metadata.put("partial_results", true);
@@ -175,7 +161,7 @@ public class RAGService {
         metadata.put("confidenceScore", conf.score());
 
         return RAGResponseDTO.builder()
-                .answer(rawAnswer)
+                .answer(unmaskedAnswer)
                 .sources(sources)
                 .metadata(metadata)
                 .confidence(conf.level())
@@ -252,8 +238,10 @@ public class RAGService {
             }
             // ─────────────────────────────────────────────────────────────────
 
-            // 4. Build context
-            String context = formatContext(relevantDocs);
+            // 4. Build context with CodecSession
+            ModelContextHandleCodec.CodecSession session = ModelContextHandleCodec.createSession(relevantDocs);
+            String context = session.encodeContext();
+            ModelContextHandleCodec.StreamHoldbackDecoder holdbackDecoder = session.createHoldbackDecoder();
 
             // 5. Prompt (use effectiveQuestion + computed confidence)
             String systemPrompt = buildSystemPrompt(conf.level(), conf.score());
@@ -287,14 +275,18 @@ public class RAGService {
                             .content())
                     .map(token -> {
                         if (jsonStarted.get())
-                            return token;
+                            return holdbackDecoder.decodeToken(token);
                         int braceIdx = token.indexOf("{");
                         if (braceIdx != -1) {
                             jsonStarted.set(true);
-                            return token.substring(braceIdx);
+                            return holdbackDecoder.decodeToken(token.substring(braceIdx));
                         }
                         return "";
                     })
+                    .concatWith(Flux.defer(() -> {
+                        String flushed = holdbackDecoder.flush();
+                        return flushed.isEmpty() ? Flux.empty() : Flux.just(flushed);
+                    }))
                     .filter(token -> !token.isEmpty());
 
             if (partialResults[0] && persistConversation) {
@@ -459,11 +451,15 @@ public class RAGService {
                 mà người dùng có thể muốn hỏi. Câu hỏi phải ngắn gọn, cụ thể, và liên quan trực tiếp
                 đến chủ đề vừa thảo luận. Không lặp lại câu hỏi gốc.
 
+                ## QUY TẮC TRÍCH DẪN & HÌNH ẢNH:
+                - Trong mảng "sources", CHỈ điền các mã handle tài liệu bạn thực sự sử dụng để trả lời (ví dụ: ["chunk://1", "wiki://1"]). Không được tự bịa handle.
+                - Giữ nguyên các thẻ ảnh dạng ![caption](wkimg:NNNN) trong "details" đúng ngữ cảnh nếu tài liệu gốc có chứa hình ảnh đó. KHÔNG tự bịa thẻ ảnh wkimg mới.
+
                 ## ĐỊNH DẠNG JSON BẮT BUỘC:
                 {
                   "summary": "Tóm tắt câu trả lời (tiếng Việt)",
                   "details": ["Chi tiết 1", "Chi tiết 2"],
-                  "sources": ["Tên tài liệu"],
+                  "sources": ["chunk://1"],
                   "confidence": "%s",
                   "confidenceScore": %.3f,
                   "suggestedFollowUps": ["Câu hỏi gợi ý 1?", "Câu hỏi gợi ý 2?", "Câu hỏi gợi ý 3?"]
