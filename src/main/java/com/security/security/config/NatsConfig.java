@@ -124,6 +124,10 @@ public class NatsConfig {
                 log.info("[NATS] Stream 'AI_KNOWLEDGE_EVENTS' already exists. Updating subjects if necessary.");
                 List<String> subjects = new ArrayList<>(streamInfo.getConfiguration().getSubjects());
                 boolean needsUpdate = false;
+                if (!subjects.contains("document.status.updated")) {
+                    subjects.add("document.status.updated");
+                    needsUpdate = true;
+                }
                 if (!subjects.contains("document.ingest.requested")) {
                     subjects.add("document.ingest.requested");
                     needsUpdate = true;
