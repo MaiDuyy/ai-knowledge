@@ -6,37 +6,31 @@ import com.security.security.dto.RAGResponseDTO;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.InjectMocks;
-import org.mockito.Mock;
-import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.ai.chat.client.ChatClient;
-import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
-@ExtendWith(MockitoExtension.class)
 class QueryUnderstandingTest {
 
-    @Mock
-    private VectorStore vectorStore;
-
-    @Mock
-    private ChatClient chatClient;
-
-    private ObjectMapper objectMapper = new ObjectMapper();
-
-    @InjectMocks
     private RAGService ragService;
+    private VectorStore vectorStore;
+    private ChatClient chatClient;
+    private ObjectMapper objectMapper;
 
     @BeforeEach
     void setUp() {
+        vectorStore = mock(VectorStore.class);
+        chatClient = mock(ChatClient.class, RETURNS_DEEP_STUBS);
+        objectMapper = new ObjectMapper();
+
+        ragService = new RAGService();
+        ReflectionTestUtils.setField(ragService, "vectorStore", vectorStore);
+        ReflectionTestUtils.setField(ragService, "chatClient", chatClient);
         ReflectionTestUtils.setField(ragService, "objectMapper", objectMapper);
     }
 
@@ -116,6 +110,6 @@ class QueryUnderstandingTest {
         assertThat(response.getMetadata()).containsEntry("intent", "GREETING");
 
         // Verify vector store was NEVER invoked
-        verify(vectorStore, never()).similaritySearch(any(SearchRequest.class));
+        verify(vectorStore, never()).similaritySearch(any());
     }
 }
