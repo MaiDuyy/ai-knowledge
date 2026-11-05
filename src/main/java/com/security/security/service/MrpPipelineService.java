@@ -16,7 +16,11 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import com.security.security.event.NatsEventPublisher;
 import org.springframework.stereotype.Service;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
+import java.util.concurrent.Semaphore;
 
 import java.time.LocalDateTime;
 import java.util.*;
@@ -75,6 +79,8 @@ public class MrpPipelineService {
     private final ExecutorService mrpVirtualThreadExecutor;
     private final ObjectMapper objectMapper;
     private final NatsEventPublisher natsEventPublisher;
+    private final TransactionTemplate transactionTemplate;
+    private final ObjectProvider<PostProcessingCoordinator> postProcessingCoordinatorProvider;
 
     public MrpPipelineService(
             LlmFactory llmFactory,
@@ -86,7 +92,9 @@ public class MrpPipelineService {
             WikiDraftService wikiDraftService,
             @Qualifier("mrpVirtualThreadExecutor") ExecutorService mrpVirtualThreadExecutor,
             ObjectMapper objectMapper,
-            NatsEventPublisher natsEventPublisher) {
+            NatsEventPublisher natsEventPublisher,
+            Optional<PlatformTransactionManager> transactionManager,
+            ObjectProvider<PostProcessingCoordinator> postProcessingCoordinatorProvider) {
         this.llmFactory = llmFactory;
         this.wikiPageRepository = wikiPageRepository;
         this.sourceChunkExtractRepository = sourceChunkExtractRepository;
@@ -97,6 +105,8 @@ public class MrpPipelineService {
         this.mrpVirtualThreadExecutor = mrpVirtualThreadExecutor;
         this.objectMapper = objectMapper;
         this.natsEventPublisher = natsEventPublisher;
+        this.transactionTemplate = transactionManager.map(TransactionTemplate::new).orElseGet(TransactionTemplate::new);
+        this.postProcessingCoordinatorProvider = postProcessingCoordinatorProvider;
     }
 
     /**
@@ -204,6 +214,8 @@ public class MrpPipelineService {
 
             List<CompletableFuture<SourceChunkExtract>> futures = new ArrayList<>();
             LlmProvider provider = llmFactory.getProvider("gemini");
+            Semaphore mapConcurrencyGate = new Semaphore(4);
+            List<Integer> failedChunkIndices = Collections.synchronizedList(new ArrayList<>());
 
             for (int i = 0; i < chunks.size(); i++) {
                 final int index = i;
@@ -238,16 +250,7 @@ public class MrpPipelineService {
                     sourceChunkExtractRepository.save(extract);
 
                     try {
-                        // Stagger start slightly to avoid bursting the API gateway/rate limits
-                        if (index > 0) {
-                            try {
-                                Thread.sleep(1500L * index);
-                            } catch (InterruptedException ie) {
-                                Thread.currentThread().interrupt();
-                                throw new RuntimeException("Map Phase chunk staggered start interrupted", ie);
-                            }
-                        }
-
+                        mapConcurrencyGate.acquire();
                         String mapSystemPrompt = MrpProductionPrompts.MAP_SYSTEM_PROMPT;
 
                         log.info("[MRP Pipeline] [Map Phase] Đang gửi yêu cầu LLM trích xuất cho chunk {}...", index);
@@ -272,6 +275,9 @@ public class MrpPipelineService {
                         log.error("[MRP Pipeline] [Map Phase] Lỗi trích xuất chunk {}: {}", index, e.getMessage());
                         extract.setStatus(SourceChunkStatus.ERROR);
                         extract.setErrorMessage(e.getMessage());
+                        failedChunkIndices.add(index);
+                    } finally {
+                        mapConcurrencyGate.release();
                     }
 
                     return sourceChunkExtractRepository.save(extract);
@@ -282,6 +288,10 @@ public class MrpPipelineService {
 
             // Wait for all Map jobs to complete
             CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+            if (!failedChunkIndices.isEmpty()) {
+                log.warn("[MRP Pipeline] [Map Phase] Phát hiện {} chunk bị lỗi: {}. Pipeline tiếp tục với partial map.",
+                        failedChunkIndices.size(), failedChunkIndices);
+            }
             log.info("[MRP Pipeline] [Map Phase] Đã hoàn tất Map Phase.");
 
             // --- PHASE 2: REDUCE PHASE (Tổng hợp, Deduplicate & Reconcile) ---
@@ -586,6 +596,10 @@ public class MrpPipelineService {
 
             plan.setPlanJson(planJson);
             plan.setStatus(autoApprove ? SourceCompilationStatus.APPROVED : SourceCompilationStatus.PENDING_REVIEW);
+            if (!failedChunkIndices.isEmpty()) {
+                String warningNote = "[WARNING: PARTIAL_MAP] Chunks " + failedChunkIndices + " failed extraction after retries.";
+                plan.setReviewNote(plan.getReviewNote() != null ? plan.getReviewNote() + "\n" + warningNote : warningNote);
+            }
             sourceCompilationPlanRepository.save(plan);
             natsEventPublisher.publishCompilationPlanUpdated(plan.getId(), plan.getSourceDocumentId(), finalWorkspaceId, plan.getStatus().name(), userId);
 
@@ -594,9 +608,12 @@ public class MrpPipelineService {
             if (autoApprove) {
                 // Automatically execute Refine & Commit Phase
                 executeCompilationPlan(plan.getId(), finalWorkspaceId, userId, true);
+            } else {
+                postProcessingCoordinatorProvider.ifAvailable(coord -> coord.decrementAndCheckCompletion(documentId));
             }
         } catch (Exception e) {
             log.error("[MRP Pipeline] [Async] Error in background compilation process: {}", e.getMessage(), e);
+            postProcessingCoordinatorProvider.ifAvailable(coord -> coord.decrementAndCheckCompletion(documentId));
             sourceCompilationPlanRepository.findById(planId).ifPresent(plan -> {
                 plan.setStatus(SourceCompilationStatus.FAILED);
                 plan.setReviewNote("Compilation failed: " + e.getMessage());
@@ -610,8 +627,11 @@ public class MrpPipelineService {
      * Chạy quy trình biên soạn thực tế dựa trên Plan đã duyệt.
      * Tạo hoặc Cập nhật các Draft cho từng Wiki Page.
      * Nếu runAutoApproveDrafts=true, tự động commit trực tiếp các Draft thành trang Wiki chính thức.
+     *
+     * ĐÃ TỐI ƯU HÓA:
+     * - KHÔNG bọc @Transactional trên toàn bộ phương thức (tránh giữ kết nối DB trong suốt các lệnh gọi LLM).
+     * - Song song hóa quá trình Refine từng trang bằng Virtual Threads kết hợp Semaphore(4).
      */
-    @Transactional
     public void executeCompilationPlan(Long planId, String workspaceId, String userId, boolean runAutoApproveDrafts) {
         log.info("[MRP Pipeline] [Refine Phase] Đang thực thi Kế hoạch Biên soạn ID: {}, runAutoApproveDrafts={}", planId, runAutoApproveDrafts);
 
@@ -627,20 +647,19 @@ public class MrpPipelineService {
             String fullText = doc != null ? doc.getMarkdownContent() : "";
 
             // Lấy workspaceId trực tiếp từ document gốc để đảm bảo tính đồng bộ tuyệt đối trong toàn bộ flow
-            String finalWorkspaceId = ScopeNormalizer.normalizeWorkspace(workspaceId);
+            String computedWs = ScopeNormalizer.normalizeWorkspace(workspaceId);
             if (doc != null) {
                 String docWs = ScopeNormalizer.normalizeWorkspace(doc.getWorkspaceId());
                 String docDept = ScopeNormalizer.normalizeDepartment(doc.getDepartmentId());
                 if (!"ALL".equals(docWs)) {
-                    finalWorkspaceId = docWs;
+                    computedWs = docWs;
                 } else if (!"ALL".equals(docDept)) {
-                    finalWorkspaceId = "ALL";
+                    computedWs = "ALL";
                 }
             }
+            final String finalWorkspaceId = computedWs;
 
             log.info("[MRP Pipeline] [Refine Phase] Workspace được xác định để tạo Draft: {}", finalWorkspaceId);
-
-            List<WikiPageDraft> createdDrafts = new ArrayList<>();
 
             // Build the list of available titles for wikilinks
             List<WikiPage> existingPages = wikiPageRepository.findByWorkspaceId(finalWorkspaceId);
@@ -656,267 +675,35 @@ public class MrpPipelineService {
                 .map(t -> "\"" + t + "\"")
                 .collect(Collectors.joining(", "));
 
+            // Song song hóa Refine bằng Virtual Threads + Semaphore(4)
+            Semaphore refineConcurrencyGate = new Semaphore(4);
+            List<CompletableFuture<WikiPageDraft>> futures = new ArrayList<>();
+
             for (Map<String, Object> item : planItems) {
-                String title = (String) item.get("title");
-                String slug = (String) item.get("slug");
-                String action = (String) item.get("action");
-                String pageType = (String) item.get("pageType");
-                if (pageType == null) {
-                    pageType = (String) item.get("page_type");
-                }
-                List<String> keyClaims = (List<String>) item.get("keyClaims");
-                if (keyClaims == null) {
-                    keyClaims = (List<String>) item.get("key_claims");
-                }
-                
-                Number wikiPageIdNum = (Number) item.get("wikiPageId");
-                if (wikiPageIdNum == null) {
-                    wikiPageIdNum = (Number) item.get("wiki_page_id");
-                }
-                Long wikiPageId = wikiPageIdNum != null ? wikiPageIdNum.longValue() : null;
-
-                List<String> tagsList = (List<String>) item.get("tags");
-                if (tagsList == null) {
-                    tagsList = (List<String>) item.get("categoryPath");
-                }
-                String tagsString = null;
-                if (tagsList != null && !tagsList.isEmpty()) {
-                    tagsString = tagsList.stream()
-                        .filter(t -> t != null && !t.trim().isEmpty())
-                        .map(String::trim)
-                        .collect(Collectors.joining(", "));
-                }
-
-                String claimsText = keyClaims != null 
-                    ? keyClaims.stream().map(c -> "- " + c).collect(Collectors.joining("\n"))
-                    : "";
-
-                String generatedContent = "";
-                Integer baseVersion = null;
-
-                // Normalize page type
-                String normalizedPageType = "concept";
-                if (pageType != null) {
-                    String pt = pageType.trim().toLowerCase();
-                    if (pt.contains("entity") || pt.contains("organization") || pt.contains("technology") || pt.contains("tool") || pt.contains("product") || pt.contains("platform") || pt.contains("person") || pt.contains("people") || pt.contains("device") || pt.contains("system") || pt.contains("thực thể")) {
-                        normalizedPageType = "entity";
-                    } else if (pt.contains("concept") || pt.contains("paradigm") || pt.contains("framework") || pt.contains("procedure") || pt.contains("rule") || pt.contains("policy") || pt.contains("design") || pt.contains("definition") || pt.contains("khái niệm")) {
-                        normalizedPageType = "concept";
-                    } else if (pt.contains("topic") || pt.contains("subject") || pt.contains("theme") || pt.contains("area") || pt.contains("tag") || pt.contains("category") || pt.contains("chủ đề")) {
-                        normalizedPageType = "topic";
-                    } else if (pt.contains("source") || pt.contains("document") || pt.contains("file") || pt.contains("article") || pt.contains("reference") || pt.contains("news") || pt.contains("report") || pt.contains("nguồn tin") || pt.contains("nguồn")) {
-                        normalizedPageType = "source";
+                CompletableFuture<WikiPageDraft> future = CompletableFuture.supplyAsync(() -> {
+                    try {
+                        refineConcurrencyGate.acquire();
+                        return compileItemToDraft(item, plan, doc, finalWorkspaceId, userId, fullText, availableTitlesList, provider);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        log.error("[MRP Pipeline] [Refine Phase] Quá trình Refine bị gián đoạn: {}", ie.getMessage());
+                        return null;
+                    } catch (Exception e) {
+                        log.error("[MRP Pipeline] [Refine Phase] Lỗi khi tạo draft cho '{}': {}", item.get("title"), e.getMessage(), e);
+                        return null;
+                    } finally {
+                        refineConcurrencyGate.release();
                     }
-                }
-
-                // ── DIRECTION 3: SOURCE page = compiled summary from raw document markdown ──
-                if ("source".equals(normalizedPageType)) {
-                    String rawMarkdown = (doc != null && doc.getMarkdownContent() != null)
-                            ? doc.getMarkdownContent() : "";
-                    if (rawMarkdown.isBlank()) {
-                        rawMarkdown = keyClaims != null
-                                ? keyClaims.stream().map(c -> "- " + c).collect(Collectors.joining("\n"))
-                                : "";
-                    }
-
-                    String sourceSystemPrompt = String.format("""
-                        You are a professional technical wiki compiler. Given the following document content, create a structured wiki summary page in Markdown format.
-                        
-                        CRITICAL GROUNDEDNESS & CITATION DIRECTIVES:
-                        - Base the summary STRICTLY on the document text provided below — do not extrapolate or inject any external facts, details, or assumptions.
-                        - Do NOT add rhetorical filler phrases like "nhằm mục đích...", "cam kết mang lại...", "có ý nghĩa quan trọng", "nhằm giúp...", "designed to...", "aims to provide...".
-                        
-                        WIKILINK DIRECTIVES (CRITICAL FOR KNOWLEDGE GRAPH):
-                        - You must scan the generated text to identify all mentions of the topics in this list: [%s].
-                        - When you mention any topic listed, you MUST wrap it in double brackets like [[Topic Title]] on its first significant mention in each section.
-                        - If the topic is written in a different grammatical variation (e.g. plural, lower-cased, possessive suffix, or translated alias), you MUST use the piped syntax: [[Topic Title|grammatical variation]] (for example: [[JWT Authentication|JWT authentications]], [[Docker|Docker's containers]], or [[Thực thể|thực thể]]).
-                        - ONLY link to topics that are exactly in the provided list. Do NOT create links to pages that are not in this list.
-                        
-                        IMAGE DIRECTIVES (CRITICAL FOR INLINE IMAGES):
-                        - You MUST preserve all image markers of the form ![caption](image://<uuid>) exactly as they are written in the text. Place the images where they are contextually relevant to the text. Do NOT invent new UUIDs or change the image:// prefix.
-                        
-                        STRUCTURE REQUIREMENTS:
-                        1. Start with a "# %s" title heading.
-                        2. Write a comprehensive summary of the document in Markdown format. Include the key facts, arguments, and conclusions.
-                        3. Use proper heading hierarchy (## for sections, ### for subsections).
-                        4. At the end, include a "## Key Takeaways" section with bullet points.
-                        5. Output ONLY the completed markdown content.
-                        """, availableTitlesList, title);
-
-                    log.info("[MRP Pipeline] [Refine Phase] SOURCE page '{}': compiling structured summary via LLM", title);
-                    generatedContent = provider.streamChat(sourceSystemPrompt, rawMarkdown, null, "mrp-source-" + slug)
-                            .collectList()
-                            .map(list -> String.join("", list))
-                            .block();
-
-                    if ("UPDATE".equals(action) && wikiPageId != null) {
-                        WikiPage page = wikiPageRepository.findById(wikiPageId).orElse(null);
-                        if (page != null) baseVersion = page.getVersion();
-                    }
-
-                } else if ("UPDATE".equals(action) && wikiPageId != null) {
-                    WikiPage page = wikiPageRepository.findById(wikiPageId)
-                            .orElseThrow(() -> new IllegalArgumentException("Target WikiPage not found ID: " + wikiPageId));
-                    
-                    baseVersion = page.getVersion();
-
-                    // --- PROMPT MERGE ---
-                    String mergeSystemPrompt = String.format("""
-                        You are an expert technical wiki compiler. Your task is to merge new facts/content into an existing wiki page (Title: %s).
-                        
-                        CRITICAL GROUNDEDNESS & CITATION DIRECTIVES:
-                        - You are strictly prohibited from generating any information, claims, assertions, details, metrics, or instructions that are not explicitly present in the "NEW CLAIMS TO MERGE" (check the "[Source Context: ...]" sections).
-                        - Do NOT add external assumptions, background knowledge, or explanations outside what is explicitly provided.
-                        - **Preserve Citations**: When merging new information with existing content, you MUST strictly preserve all existing inline chunk citations (e.g., [c003] or [Source Context: ...]).
-                        - **Mandatory Tracing**: Any newly added factual claim, entity, or numerical data MUST be followed by its inline citation to the appropriate source chunk (e.g., [Source Context: ...]).
-                        - **Close to Source Wording**: Stay close to the source wording. Reuse the source's own sentences; you may lightly reorder, deduplicate, and join related sentences, but do NOT rephrase for style, do NOT expand short statements into longer ones, and do NOT invent transitional sentences.
-                        - **Do NOT Over-Structure**: Only introduce a section heading (##, ###) if the source itself uses that heading OR the page already has one from existing content. Avoid inventing a hierarchy of empty subsections.
-                        - **Do NOT add rhetorical filler**: Phrases like "nhằm mục đích...", "cam kết mang lại...", "có ý nghĩa quan trọng", "nhằm giúp...", "designed to...", "aims to provide..." MUST NOT appear unless they are literally present in the source chunks.
-                        
-                        SCOPE & CONFLICT CHECK:
-                        - Verify that the "NEW CLAIMS TO MERGE" are actually about **%s**. If a piece of new info clearly belongs to a DIFFERENT but related topic (e.g. this page is about "Resident ID Card" but new info is about "Work Residence Permit"), you MUST REJECT that part of the new information and DO NOT add it.
-                        
-                        CONTRADICTIONS DIRECTIVES:
-                        - If a new claim directly contradicts existing content, check if the newer info clearly supersedes it. If so, update the text to reflect the newer cited information AND add a brief "Contradictions / Updates" section at the bottom summarizing the change with citations.
-                        - If the conflict is ambiguous or unresolved, do not overwrite the existing content; instead, add a "Contradictions / Updates" section describing the conflict with citations.
-
-                        WIKILINK DIRECTIVES (CRITICAL FOR KNOWLEDGE GRAPH):
-                        - You must scan the generated text to identify all mentions of the topics in this list: [%s].
-                        - When you mention any topic listed, you MUST wrap it in double brackets like [[Topic Title]] on its first significant mention in the text.
-                        - If the topic is written in a different grammatical variation (e.g. plural, lower-cased, possessive suffix, or translated alias), you MUST use the piped syntax: [[Topic Title|grammatical variation]] (for example: [[JWT Authentication|JWT authentications]], [[Docker|Docker's containers]], or [[Thực thể|thực thể]]).
-                        - ONLY link to topics that are exactly in the provided list. Do NOT create links to pages that are not in this list.
-                        - This is critical for connecting nodes on the visual map. If a topic is in the list, you must link to it.
-                        
-                        IMAGE DIRECTIVES (CRITICAL FOR INLINE IMAGES):
-                        - You MUST preserve all image markers of the form ![caption](image://<uuid>) exactly as they are written in the new claims if they are relevant to this topic. Do NOT invent new UUIDs or change the image:// prefix.
-                        
-                        You MUST:
-                        1. Carefully integrate all new claims/facts into the appropriate sections of the existing page content.
-                        2. Maintain the structured, professional markdown style (titles, tables, bold text).
-                        3. DO NOT delete, truncate, or lose any valuable context or sections from the original article.
-                        4. Output ONLY the completed, fully updated markdown content.
-                        """, title, title, availableTitlesList);
-
-                    String imageSection = "";
-                    List<String> imageMarkers = collectRelevantImageMarkers(keyClaims, fullText, normalizedPageType);
-                    if (!imageMarkers.isEmpty()) {
-                        imageSection = "\n## Images near this page's evidence\n"
-                            + "The following image markers appear near the evidence for this page. "
-                            + "Embed each marker VERBATIM in the most contextually appropriate section, "
-                            + "or omit if not relevant. Do NOT invent image UUIDs.\n\n"
-                            + String.join("\n", imageMarkers.stream().map(m -> "- " + m).toList())
-                            + "\n";
-                    }
-
-                    String userContent = String.format(
-                            "--- ORIGINAL WIKI CONTENT ---\n%s\n\n--- NEW CLAIMS TO MERGE ---\n%s\n\n%s", 
-                            page.getContent(), claimsText, imageSection
-                    );
-
-                    log.info("[MRP Pipeline] [Refine Phase] Trộn nội dung (Prompt Merge) cho trang ID: {}", wikiPageId);
-                    String mergedContent = provider.streamChat(mergeSystemPrompt, userContent, null, "mrp-merge-" + wikiPageId)
-                             .collectList()
-                             .map(list -> String.join("", list))
-                             .block();
-
-                    if (mergedContent != null) {
-                        mergedContent = mergedContent.trim();
-                        int maxInputLen = Math.max(page.getContent().length(), claimsText.length());
-                        int minAcceptable = (int) (maxInputLen * 0.7);
-                        if (mergedContent.length() < minAcceptable) {
-                            log.warn("[MRP Pipeline] [Refine Phase] Merge rejected for page ID {} due to truncation (size: {}, threshold: {}). Falling back to new claims.", 
-                                    wikiPageId, mergedContent.length(), minAcceptable);
-                            generatedContent = claimsText;
-                        } else {
-                            generatedContent = mergedContent;
-                        }
-                    } else {
-                        generatedContent = claimsText;
-                    }
-
-                } else {
-                    // --- CREATE NEW PAGE ---
-                    String createSystemPrompt = String.format("""
-                        You are an expert enterprise wiki compiler. Your job is to draft a comprehensive and structured markdown wiki page based STRICTLY on the provided key claims.
-                        
-                        CRITICAL GROUNDEDNESS & CITATION DIRECTIVES:
-                        - You are strictly prohibited from generating, expanding, or assuming any information, claims, assertions, metrics, details, or instructions that are not explicitly mentioned in the "Key Claims" (check the "[Source Context: ...]" sections).
-                        - Every single fact, number, and name MUST be directly grounded in the source context provided.
-                        - Do NOT extrapolate. If the context is very brief, write a very short, concise, but accurate wiki entry rather than adding hallucinated details or external knowledge.
-                        - **Mandatory Tracing**: Any factual claim, entity, or numerical data MUST be followed by its inline citation to the appropriate source chunk (e.g. [Source Context: ...]).
-                        - **Close to Source Wording**: Stay close to the source wording. Reuse the source's own sentences; you may lightly reorder, deduplicate, and join related sentences, but do NOT rephrase for style, do NOT expand short statements into longer ones, and do NOT invent transitional sentences.
-                        - **Do NOT Over-Structure**: Only introduce a section heading (##, ###) if the source itself uses that heading. For flat source text, a single "# %s" heading plus 1-2 short paragraphs and a flat list of facts is preferred over inventing a hierarchy of empty subsections.
-                        - **Do NOT add rhetorical filler**: Phrases like "nhằm mục đích...", "cam kết mang lại...", "có ý nghĩa quan trọng", "nhằm giúp...", "designed to...", "aims to provide..." MUST NOT appear unless they are literally present in the source chunks.
-                        
-                        SCOPE DISCIPLINE:
-                        - Ensure that the generated page is strictly and solely about **%s**. If any claims provided belong to a different topic, DO NOT write them on this page.
-                        
-                        WIKILINK DIRECTIVES (CRITICAL FOR KNOWLEDGE GRAPH):
-                        - You must scan the generated text to identify all mentions of the topics in this list: [%s].
-                        - When you mention any topic listed, you MUST wrap it in double brackets like [[Topic Title]] on its first significant mention in the text.
-                        - If the topic is written in a different grammatical variation (e.g. plural, lower-cased, possessive suffix, or translated alias), you MUST use the piped syntax: [[Topic Title|grammatical variation]] (for example: [[JWT Authentication|JWT authentications]], [[Docker|Docker's containers]], or [[Thực thể|thực thể]]).
-                        - ONLY link to topics that are exactly in the provided list. Do NOT create links to pages that are not in this list.
-                        - This is critical for connecting nodes on the visual map. If a topic is in the list, you must link to it.
-                        
-                        IMAGE DIRECTIVES (CRITICAL FOR INLINE IMAGES):
-                        - You MUST preserve all image markers of the form ![caption](image://<uuid>) exactly as they are written in the key claims if they are relevant to this topic. Do NOT invent new UUIDs or change the image:// prefix.
-                        
-                        You MUST:
-                        1. Structure the content logically with heading blocks (#, ##, ###).
-                        2. Start with a solid opening definition block detailing what this topic is, relying only on the provided context.
-                        3. Thoroughly structure the key claims/facts into clean markdown paragraphs or lists, citing the details.
-                        4. Use markdown formatting like bold text, lists, and tables where suitable to maximize readability.
-                        5. Output ONLY the raw markdown content.
-                        """, title, title, availableTitlesList);
-
-                    String imageSection = "";
-                    List<String> imageMarkers = collectRelevantImageMarkers(keyClaims, fullText, normalizedPageType);
-                    if (!imageMarkers.isEmpty()) {
-                        imageSection = "\n## Images near this page's evidence\n"
-                            + "The following image markers appear near the evidence for this page. "
-                            + "Embed each marker VERBATIM in the most contextually appropriate section, "
-                            + "or omit if not relevant. Do NOT invent image UUIDs.\n\n"
-                            + String.join("\n", imageMarkers.stream().map(m -> "- " + m).toList())
-                            + "\n";
-                    }
-
-                    String userContent = String.format(
-                            "Topic: %s\nType: %s\nKey Claims:\n%s\n\n%s", 
-                            title, normalizedPageType, claimsText, imageSection
-                    );
-
-                    log.info("[MRP Pipeline] [Refine Phase] Biên soạn trang mới: {}", title);
-                    generatedContent = provider.streamChat(createSystemPrompt, userContent, null, "mrp-create-" + slug)
-                            .collectList()
-                            .map(list -> String.join("", list))
-                            .block();
-                }
-
-                // Create a WikiPageDraft in PENDING state
-                WikiPageDraft draft = WikiPageDraft.builder()
-                        .wikiPageId(wikiPageId)
-                        .sourceDocumentId(plan.getSourceDocumentId())
-                        .slug(slug)
-                        .title(title)
-                        .pageType(WikiPageType.fromValue(normalizedPageType))
-                        .content(generatedContent)
-                        .summary(String.format("Compiled from document ID: %d", plan.getSourceDocumentId()))
-                        .workspaceId(finalWorkspaceId)
-                        .departmentId(plan.getDepartmentId())
-                        .allowedRoles(plan.getAllowedRoles() != null ? plan.getAllowedRoles() : "ALL")
-                        .securityClassification(plan.getSecurityClassification() != null ? plan.getSecurityClassification() : SecurityClassification.INTERNAL)
-                        .authorId(userId)
-                        .status(WikiPageDraftStatus.PENDING)
-                        .baseVersion(baseVersion)
-                        .tags(tagsString)
-                        .note("Automatically compiled from MRP pipeline.")
-                        .build();
-
-                WikiPageDraft savedDraft = wikiPageDraftRepository.save(draft);
-                createdDrafts.add(savedDraft);
-                natsEventPublisher.publishWikiDraftUpdated(savedDraft.getId(), savedDraft.getTitle(), savedDraft.getSlug(), savedDraft.getWorkspaceId(), savedDraft.getStatus().name(), userId);
-                log.info("[MRP Pipeline] [Refine Phase] Đã tạo Draft nháp ID: {} cho trang '{}'", savedDraft.getId(), title);
+                }, mrpVirtualThreadExecutor);
+                futures.add(future);
             }
+
+            CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+
+            List<WikiPageDraft> createdDrafts = futures.stream()
+                    .map(CompletableFuture::join)
+                    .filter(Objects::nonNull)
+                    .collect(Collectors.toList());
 
             // VERIFY PHASE: runs after all drafts created, before auto-approve,
             // so coverage gaps and conflict callouts are baked into content before commit.
@@ -951,12 +738,295 @@ public class MrpPipelineService {
                 }
             }
 
+            // Báo cho PostProcessingCoordinator biết tiến trình hoàn tất để giảm pendingSubtasks
+            postProcessingCoordinatorProvider.ifAvailable(coord -> coord.decrementAndCheckCompletion(plan.getSourceDocumentId()));
+
             log.info("[MRP Pipeline] Hoàn tất thực thi Kế hoạch Biên soạn ID: {}", planId);
 
         } catch (Exception e) {
             log.error("[MRP Pipeline] Gặp lỗi khi thực thi Kế hoạch Biên soạn: {}", e.getMessage(), e);
             throw new RuntimeException("Plan execution failed: " + e.getMessage(), e);
         }
+    }
+
+
+    /**
+     * Soạn thảo 1 WikiPageDraft (SOURCE, UPDATE, hoặc CREATE) độc lập.
+     * Cuộc gọi LLM diễn ra ngoài giao dịch DB (@Transactional) để tránh chiếm giữ kết nối HikariCP.
+     */
+    private WikiPageDraft compileItemToDraft(
+            Map<String, Object> item,
+            SourceCompilationPlan plan,
+            Document doc,
+            String finalWorkspaceId,
+            String userId,
+            String fullText,
+            String availableTitlesList,
+            LlmProvider provider) {
+
+        String title = (String) item.get("title");
+        String slug = (String) item.get("slug");
+        String action = (String) item.get("action");
+        String pageType = (String) item.get("pageType");
+        if (pageType == null) {
+            pageType = (String) item.get("page_type");
+        }
+        List<String> keyClaims = (List<String>) item.get("keyClaims");
+        if (keyClaims == null) {
+            keyClaims = (List<String>) item.get("key_claims");
+        }
+
+        Number wikiPageIdNum = (Number) item.get("wikiPageId");
+        if (wikiPageIdNum == null) {
+            wikiPageIdNum = (Number) item.get("wiki_page_id");
+        }
+        Long wikiPageId = wikiPageIdNum != null ? wikiPageIdNum.longValue() : null;
+
+        List<String> tagsList = (List<String>) item.get("tags");
+        if (tagsList == null) {
+            tagsList = (List<String>) item.get("categoryPath");
+        }
+        String tagsString = null;
+        if (tagsList != null && !tagsList.isEmpty()) {
+            tagsString = tagsList.stream()
+                .filter(t -> t != null && !t.trim().isEmpty())
+                .map(String::trim)
+                .collect(Collectors.joining(", "));
+        }
+
+        String claimsText = keyClaims != null
+            ? keyClaims.stream().map(c -> "- " + c).collect(Collectors.joining("\n"))
+            : "";
+
+        String generatedContent = "";
+        Integer baseVersion = null;
+
+        String normalizedPageType = "concept";
+        if (pageType != null) {
+            String pt = pageType.trim().toLowerCase();
+            if (pt.contains("entity") || pt.contains("organization") || pt.contains("technology") || pt.contains("tool") || pt.contains("product") || pt.contains("platform") || pt.contains("person") || pt.contains("people") || pt.contains("device") || pt.contains("system") || pt.contains("thực thể")) {
+                normalizedPageType = "entity";
+            } else if (pt.contains("concept") || pt.contains("paradigm") || pt.contains("framework") || pt.contains("procedure") || pt.contains("rule") || pt.contains("policy") || pt.contains("design") || pt.contains("definition") || pt.contains("khái niệm")) {
+                normalizedPageType = "concept";
+            } else if (pt.contains("topic") || pt.contains("subject") || pt.contains("theme") || pt.contains("area") || pt.contains("tag") || pt.contains("category") || pt.contains("chủ đề")) {
+                normalizedPageType = "topic";
+            } else if (pt.contains("source") || pt.contains("document") || pt.contains("file") || pt.contains("article") || pt.contains("reference") || pt.contains("news") || pt.contains("report") || pt.contains("nguồn tin") || pt.contains("nguồn")) {
+                normalizedPageType = "source";
+            }
+        }
+
+        if ("source".equals(normalizedPageType)) {
+            String rawMarkdown = (doc != null && doc.getMarkdownContent() != null)
+                    ? doc.getMarkdownContent() : "";
+            if (rawMarkdown.isBlank()) {
+                rawMarkdown = keyClaims != null
+                        ? keyClaims.stream().map(c -> "- " + c).collect(Collectors.joining("\n"))
+                        : "";
+            }
+
+            String sourceSystemPrompt = String.format("""
+                You are a professional technical wiki compiler. Given the following document content, create a structured wiki summary page in Markdown format.
+                
+                CRITICAL GROUNDEDNESS & CITATION DIRECTIVES:
+                - Base the summary STRICTLY on the document text provided below — do not extrapolate or inject any external facts, details, or assumptions.
+                - Do NOT add rhetorical filler phrases like "nhằm mục đích...", "cam kết mang lại...", "có ý nghĩa quan trọng", "nhằm giúp...", "designed to...", "aims to provide...".
+                
+                WIKILINK DIRECTIVES (CRITICAL FOR KNOWLEDGE GRAPH):
+                - You must scan the generated text to identify all mentions of the topics in this list: [%s].
+                - When you mention any topic listed, you MUST wrap it in double brackets like [[Topic Title]] on its first significant mention in each section.
+                - If the topic is written in a different grammatical variation (e.g. plural, lower-cased, possessive suffix, or translated alias), you MUST use the piped syntax: [[Topic Title|grammatical variation]] (for example: [[JWT Authentication|JWT authentications]], [[Docker|Docker's containers]], or [[Thực thể|thực thể]]).
+                - ONLY link to topics that are exactly in the provided list. Do NOT create links to pages that are not in this list.
+                
+                IMAGE DIRECTIVES (CRITICAL FOR INLINE IMAGES):
+                - You MUST preserve all image markers of the form ![caption](image://<uuid>) exactly as they are written in the text. Place the images where they are contextually relevant to the text. Do NOT invent new UUIDs or change the image:// prefix.
+                
+                STRUCTURE REQUIREMENTS:
+                1. Start with a "# %s" title heading.
+                2. Write a comprehensive summary of the document in Markdown format. Include the key facts, arguments, and conclusions.
+                3. Use proper heading hierarchy (## for sections, ### for subsections).
+                4. At the end, include a "## Key Takeaways" section with bullet points.
+                5. Output ONLY the completed markdown content.
+                """, availableTitlesList, title);
+
+            log.info("[MRP Pipeline] [Refine Phase] SOURCE page '{}': compiling structured summary via LLM", title);
+            generatedContent = provider.streamChat(sourceSystemPrompt, rawMarkdown, null, "mrp-source-" + slug)
+                    .collectList()
+                    .map(list -> String.join("", list))
+                    .block();
+
+            if ("UPDATE".equals(action) && wikiPageId != null) {
+                WikiPage page = wikiPageRepository.findById(wikiPageId).orElse(null);
+                if (page != null) baseVersion = page.getVersion();
+            }
+
+        } else if ("UPDATE".equals(action) && wikiPageId != null) {
+            WikiPage page = wikiPageRepository.findById(wikiPageId)
+                    .orElseThrow(() -> new IllegalArgumentException("Target WikiPage not found ID: " + wikiPageId));
+
+            baseVersion = page.getVersion();
+
+            String mergeSystemPrompt = String.format("""
+                You are an expert technical wiki compiler. Your task is to merge new facts/content into an existing wiki page (Title: %s).
+                
+                CRITICAL GROUNDEDNESS & CITATION DIRECTIVES:
+                - You are strictly prohibited from generating any information, claims, assertions, details, metrics, or instructions that are not explicitly present in the "NEW CLAIMS TO MERGE" (check the "[Source Context: ...]" sections).
+                - Do NOT add external assumptions, background knowledge, or explanations outside what is explicitly provided.
+                - **Preserve Citations**: When merging new information with existing content, you MUST strictly preserve all existing inline chunk citations (e.g., [c003] or [Source Context: ...]).
+                - **Mandatory Tracing**: Any newly added factual claim, entity, or numerical data MUST be followed by its inline citation to the appropriate source chunk (e.g., [Source Context: ...]).
+                - **Close to Source Wording**: Stay close to the source wording. Reuse the source's own sentences; you may lightly reorder, deduplicate, and join related sentences, but do NOT rephrase for style, do NOT expand short statements into longer ones, and do NOT invent transitional sentences.
+                - **Do NOT Over-Structure**: Only introduce a section heading (##, ###) if the source itself uses that heading OR the page already has one from existing content. Avoid inventing a hierarchy of empty subsections.
+                - **Do NOT add rhetorical filler**: Phrases like "nhằm mục đích...", "cam kết mang lại...", "có ý nghĩa quan trọng", "nhằm giúp...", "designed to...", "aims to provide..." MUST NOT appear unless they are literally present in the source chunks.
+                
+                SCOPE & CONFLICT CHECK:
+                - Verify that the "NEW CLAIMS TO MERGE" are actually about **%s**. If a piece of new info clearly belongs to a DIFFERENT but related topic (e.g. this page is about "Resident ID Card" but new info is about "Work Residence Permit"), you MUST REJECT that part of the new information and DO NOT add it.
+                
+                CONTRADICTIONS DIRECTIVES:
+                - If a new claim directly contradicts existing content, check if the newer info clearly supersedes it. If so, update the text to reflect the newer cited information AND add a brief "Contradictions / Updates" section at the bottom summarizing the change with citations.
+                - If the conflict is ambiguous or unresolved, do not overwrite the existing content; instead, add a "Contradictions / Updates" section describing the conflict with citations.
+
+                WIKILINK DIRECTIVES (CRITICAL FOR KNOWLEDGE GRAPH):
+                - You must scan the generated text to identify all mentions of the topics in this list: [%s].
+                - When you mention any topic listed, you MUST wrap it in double brackets like [[Topic Title]] on its first significant mention in the text.
+                - If the topic is written in a different grammatical variation (e.g. plural, lower-cased, possessive suffix, or translated alias), you MUST use the piped syntax: [[Topic Title|grammatical variation]] (for example: [[JWT Authentication|JWT authentications]], [[Docker|Docker's containers]], or [[Thực thể|thực thể]]).
+                - ONLY link to topics that are exactly in the provided list. Do NOT create links to pages that are not in this list.
+                - This is critical for connecting nodes on the visual map. If a topic is in the list, you must link to it.
+                
+                IMAGE DIRECTIVES (CRITICAL FOR INLINE IMAGES):
+                - You MUST preserve all image markers of the form ![caption](image://<uuid>) exactly as they are written in the new claims if they are relevant to this topic. Do NOT invent new UUIDs or change the image:// prefix.
+                
+                You MUST:
+                1. Carefully integrate all new claims/facts into the appropriate sections of the existing page content.
+                2. Maintain the structured, professional markdown style (titles, tables, bold text).
+                3. DO NOT delete, truncate, or lose any valuable context or sections from the original article.
+                4. Output ONLY the completed, fully updated markdown content.
+                """, title, title, availableTitlesList);
+
+            String imageSection = "";
+            List<String> imageMarkers = collectRelevantImageMarkers(keyClaims, fullText, normalizedPageType);
+            if (!imageMarkers.isEmpty()) {
+                imageSection = "\n## Images near this page's evidence\n"
+                    + "The following image markers appear near the evidence for this page. "
+                    + "Embed each marker VERBATIM in the most contextually appropriate section, "
+                    + "or omit if not relevant. Do NOT invent image UUIDs.\n\n"
+                    + String.join("\n", imageMarkers.stream().map(m -> "- " + m).toList())
+                    + "\n";
+            }
+
+            String userContent = String.format(
+                    "--- ORIGINAL WIKI CONTENT ---\n%s\n\n--- NEW CLAIMS TO MERGE ---\n%s\n\n%s",
+                    page.getContent(), claimsText, imageSection
+            );
+
+            log.info("[MRP Pipeline] [Refine Phase] Trộn nội dung (Prompt Merge) cho trang ID: {}", wikiPageId);
+            String mergedContent = provider.streamChat(mergeSystemPrompt, userContent, null, "mrp-merge-" + wikiPageId)
+                     .collectList()
+                     .map(list -> String.join("", list))
+                     .block();
+
+            if (mergedContent != null) {
+                mergedContent = mergedContent.trim();
+                int maxInputLen = Math.max(page.getContent().length(), claimsText.length());
+                int minAcceptable = (int) (maxInputLen * 0.7);
+                if (mergedContent.length() < minAcceptable) {
+                    log.warn("[MRP Pipeline] [Refine Phase] Merge rejected for page ID {} due to truncation (size: {}, threshold: {}). Falling back to new claims.",
+                            wikiPageId, mergedContent.length(), minAcceptable);
+                    generatedContent = claimsText;
+                } else {
+                    generatedContent = mergedContent;
+                }
+            } else {
+                generatedContent = claimsText;
+            }
+
+        } else {
+            // CREATE NEW PAGE
+            String createSystemPrompt = String.format("""
+                You are an expert enterprise wiki compiler. Your job is to draft a comprehensive and structured markdown wiki page based STRICTLY on the provided key claims.
+                
+                CRITICAL GROUNDEDNESS & CITATION DIRECTIVES:
+                - You are strictly prohibited from generating, expanding, or assuming any information, claims, assertions, metrics, details, or instructions that are not explicitly mentioned in the "Key Claims" (check the "[Source Context: ...]" sections).
+                - Every single fact, number, and name MUST be directly grounded in the source context provided.
+                - Do NOT extrapolate. If the context is very brief, write a very short, concise, but accurate wiki entry rather than adding hallucinated details or external knowledge.
+                - **Mandatory Tracing**: Any factual claim, entity, or numerical data MUST be followed by its inline citation to the appropriate source chunk (e.g. [Source Context: ...]).
+                - **Close to Source Wording**: Stay close to the source wording. Reuse the source's own sentences; you may lightly reorder, deduplicate, and join related sentences, but do NOT rephrase for style, do NOT expand short statements into longer ones, and do NOT invent transitional sentences.
+                - **Do NOT Over-Structure**: Only introduce a section heading (##, ###) if the source itself uses that heading. For flat source text, a single "# %s" heading plus 1-2 short paragraphs and a flat list of facts is preferred over inventing a hierarchy of empty subsections.
+                - **Do NOT add rhetorical filler**: Phrases like "nhằm mục đích...", "cam kết mang lại...", "có ý nghĩa quan trọng", "nhằm giúp...", "designed to...", "aims to provide..." MUST NOT appear unless they are literally present in the source chunks.
+                
+                SCOPE DISCIPLINE:
+                - Ensure that the generated page is strictly and solely about **%s**. If any claims provided belong to a different topic, DO NOT write them on this page.
+                
+                WIKILINK DIRECTIVES (CRITICAL FOR KNOWLEDGE GRAPH):
+                - You must scan the generated text to identify all mentions of the topics in this list: [%s].
+                - When you mention any topic listed, you MUST wrap it in double brackets like [[Topic Title]] on its first significant mention in the text.
+                - If the topic is written in a different grammatical variation (e.g. plural, lower-cased, possessive suffix, or translated alias), you MUST use the piped syntax: [[Topic Title|grammatical variation]] (for example: [[JWT Authentication|JWT authentications]], [[Docker|Docker's containers]], or [[Thực thể|thực thể]]).
+                - ONLY link to topics that are exactly in the provided list. Do NOT create links to pages that are not in this list.
+                - This is critical for connecting nodes on the visual map. If a topic is in the list, you must link to it.
+                
+                IMAGE DIRECTIVES (CRITICAL FOR INLINE IMAGES):
+                - You MUST preserve all image markers of the form ![caption](image://<uuid>) exactly as they are written in the key claims if they are relevant to this topic. Do NOT invent new UUIDs or change the image:// prefix.
+                
+                You MUST:
+                1. Structure the content logically with heading blocks (#, ##, ###).
+                2. Start with a solid opening definition block detailing what this topic is, relying only on the provided context.
+                3. Thoroughly structure the key claims/facts into clean markdown paragraphs or lists, citing the details.
+                4. Use markdown formatting like bold text, lists, and tables where suitable to maximize readability.
+                5. Output ONLY the raw markdown content.
+                """, title, title, availableTitlesList);
+
+            String imageSection = "";
+            List<String> imageMarkers = collectRelevantImageMarkers(keyClaims, fullText, normalizedPageType);
+            if (!imageMarkers.isEmpty()) {
+                imageSection = "\n## Images near this page's evidence\n"
+                    + "The following image markers appear near the evidence for this page. "
+                    + "Embed each marker VERBATIM in the most contextually appropriate section, "
+                    + "or omit if not relevant. Do NOT invent image UUIDs.\n\n"
+                    + String.join("\n", imageMarkers.stream().map(m -> "- " + m).toList())
+                    + "\n";
+            }
+
+            String userContent = String.format(
+                    "Topic: %s\nType: %s\nKey Claims:\n%s\n\n%s",
+                    title, normalizedPageType, claimsText, imageSection
+            );
+
+            log.info("[MRP Pipeline] [Refine Phase] Biên soạn trang mới: {}", title);
+            generatedContent = provider.streamChat(createSystemPrompt, userContent, null, "mrp-create-" + slug)
+                    .collectList()
+                    .map(list -> String.join("", list))
+                    .block();
+        }
+
+        final String finalContent = generatedContent;
+        final Integer finalBaseVersion = baseVersion;
+        final String finalTags = tagsString;
+        final String finalPageType = normalizedPageType;
+
+        // Lưu bản ghi WikiPageDraft vào DB trong giao dịch ngắn hạn
+        return transactionTemplate.execute(status -> {
+            WikiPageDraft draft = WikiPageDraft.builder()
+                    .wikiPageId(wikiPageId)
+                    .sourceDocumentId(plan.getSourceDocumentId())
+                    .slug(slug)
+                    .title(title)
+                    .pageType(WikiPageType.fromValue(finalPageType))
+                    .content(finalContent)
+                    .summary(String.format("Compiled from document ID: %d", plan.getSourceDocumentId()))
+                    .workspaceId(finalWorkspaceId)
+                    .departmentId(plan.getDepartmentId())
+                    .allowedRoles(plan.getAllowedRoles() != null ? plan.getAllowedRoles() : "ALL")
+                    .securityClassification(plan.getSecurityClassification() != null ? plan.getSecurityClassification() : SecurityClassification.INTERNAL)
+                    .authorId(userId)
+                    .status(WikiPageDraftStatus.PENDING)
+                    .baseVersion(finalBaseVersion)
+                    .tags(finalTags)
+                    .note("Automatically compiled from MRP pipeline.")
+                    .build();
+
+            WikiPageDraft saved = wikiPageDraftRepository.save(draft);
+            natsEventPublisher.publishWikiDraftUpdated(saved.getId(), saved.getTitle(), saved.getSlug(), saved.getWorkspaceId(), saved.getStatus().name(), userId);
+            log.info("[MRP Pipeline] [Refine Phase] Đã tạo Draft nháp ID: {} cho trang '{}'", saved.getId(), title);
+            return saved;
+        });
     }
 
     // --- VERIFY PHASE ---
