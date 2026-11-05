@@ -116,6 +116,9 @@ public class Document {
     @Column(name = "summary", columnDefinition = "TEXT")
     private String summary;
 
+    @Column(name = "metadata", columnDefinition = "TEXT")
+    private String metadata;
+
     @Column(name = "pending_subtasks")
     @Builder.Default
     private Integer pendingSubtasks = 0;

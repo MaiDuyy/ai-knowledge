@@ -234,5 +234,22 @@ public interface WikiPageRepository extends JpaRepository<WikiPage, Long> {
         @Param("pageType") com.security.security.entity.enumeration.WikiPageType pageType,
         Pageable pageable
     );
-}
 
+    /**
+     * Native PostgreSQL pg_trgm similarity search for candidate wiki pages.
+     * Used in MRP Reduce/Plan phases for scoped entity resolution.
+     */
+    @Query(value = """
+        SELECT * FROM wiki_pages w
+        WHERE (w.workspace_id = :workspaceId OR w.workspace_id = 'ALL' OR w.workspace_id = 'GLOBAL' OR w.workspace_id IS NULL)
+          AND similarity(LOWER(w.title), LOWER(:candidateName)) >= :minSimilarity
+        ORDER BY similarity(LOWER(w.title), LOWER(:candidateName)) DESC
+        LIMIT :limit
+        """, nativeQuery = true)
+    List<WikiPage> findSimilarPagesByTitle(
+        @Param("workspaceId") String workspaceId,
+        @Param("candidateName") String candidateName,
+        @Param("minSimilarity") double minSimilarity,
+        @Param("limit") int limit
+    );
+}

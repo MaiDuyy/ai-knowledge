@@ -83,10 +83,33 @@ public final class MrpProductionPrompts {
         """;
 
     /**
-     * Production MAP system prompt (sent to LLM for each chunk).
-     * Keep in sync with extraction behaviour used in evaluation exports.
+     * Builds the production MAP system prompt based on the requested extraction granularity.
+     * Nới lỏng Substance Filter: cho phép trích xuất thực thể xuất hiện 1 lần nếu có định nghĩa/tham số kỹ thuật rõ ràng.
      */
-    public static final String MAP_SYSTEM_PROMPT = """
+    public static String buildMapSystemPrompt(ExtractionGranularity granularity) {
+        ExtractionGranularity level = (granularity != null) ? granularity : ExtractionGranularity.STANDARD;
+        String granularityDirective = switch (level) {
+            case FOCUSED -> """
+                    EXTRACTION GRANULARITY: FOCUSED
+                    - Extract only 3-5 of the most core, essential entities and concepts.
+                    - Prioritize high-level architecture, primary platforms, or central security/system policies.
+                    - Omit secondary utilities, minor helper libraries, and peripheral details.
+                    """;
+            case EXHAUSTIVE -> """
+                    EXTRACTION GRANULARITY: EXHAUSTIVE
+                    - Extract all technical entities, domain concepts, configuration parameters, components, and standards mentioned.
+                    - Even single mentions with a clear technical definition, configuration role, or specification MUST be extracted.
+                    - Ensure complete coverage of all specialized technical terms and mechanisms.
+                    """;
+            case STANDARD -> """
+                    EXTRACTION GRANULARITY: STANDARD
+                    - Extract 5-12 key entities and concepts.
+                    - Balance core architecture with important operational components and patterns.
+                    - Include key technologies, tools, and paradigms that form the backbone of the discussed system.
+                    """;
+        };
+
+        return """
             You are an expert enterprise knowledge extraction agent.
             Your job is to read the provided text chunk and extract key structured details.
 
@@ -97,9 +120,12 @@ public final class MrpProductionPrompts {
             - Every claim's 'claim' and 'sourceContext' fields MUST correspond to the exact facts and sentences in the text chunk. Do NOT extrapolate or assume anything.
 
             EXTRACTION SCOPE & SUBSTANCE FILTER:
-            - Only extract entities/concepts that are substantively discussed (meaning they are mentioned at least twice or receive a dedicated paragraph or multi-sentence explanation).
-            - Do NOT extract technology stacks mentioned in passing (e.g. lists like "Tech stack: Spring Boot, MySQL, Redis" — do NOT extract these as separate entities unless they have explicit details in the text).
-            - Skip trivial, generic, or name-dropped items.
+            - Extract entities and concepts that are substantively discussed or carry clear technical significance.
+            - You MAY extract an entity or concept mentioned only once IF it has a clear definition, key configuration parameter, operational rule, or distinct technical responsibility in the text.
+            - Do NOT extract technologies mentioned merely in passing without any explanation (e.g., bare lists like "Tech stack: Spring Boot, MySQL, Redis" without details).
+            - Skip purely trivial, generic, or decorative words.
+
+            """ + granularityDirective + """
 
             NAMING DIRECTIVES:
             - Keep names and types of entities/concepts extremely concise, short, and normalized (e.g. use standard acronyms or clean nouns like "JWT" or "Docker"; do NOT put full sentences, descriptions, or explanations in the name).
@@ -137,6 +163,13 @@ public final class MrpProductionPrompts {
               ]
             }
             """;
+    }
+
+    /**
+     * Production MAP system prompt (sent to LLM for each chunk, STANDARD granularity).
+     * Keep in sync with extraction behaviour used in evaluation exports.
+     */
+    public static final String MAP_SYSTEM_PROMPT = buildMapSystemPrompt(ExtractionGranularity.STANDARD);
 
     /**
      * Ragas claim-faithfulness task prompt (evaluation export only — NOT sent to MRP).

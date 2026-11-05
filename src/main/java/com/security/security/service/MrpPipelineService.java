@@ -10,6 +10,7 @@ import com.security.security.entity.enumeration.WikiPageDraftStatus;
 import com.security.security.entity.enumeration.SecurityClassification;
 import com.security.security.entity.enumeration.WikiPageType;
 import com.security.security.repository.*;
+import com.security.security.util.TextSimilarityUtils;
 import com.security.security.provider.LlmFactory;
 import com.security.security.provider.LlmProvider;
 import lombok.extern.slf4j.Slf4j;
@@ -212,6 +213,22 @@ public class MrpPipelineService {
             List<String> chunks = splitIntoChunks(actualContent, 20000, 1000);
             log.info("[MRP Pipeline] [Map Phase] Phân tách thành {} chunks.", chunks.size());
 
+            // Đọc cấu hình độ mịn trích xuất (ExtractionGranularity) từ metadata tài liệu nếu có
+            ExtractionGranularity extractionGranularity = ExtractionGranularity.STANDARD;
+            Document sourceDocForMeta = documentRepository.findById(documentId).orElse(null);
+            if (sourceDocForMeta != null && sourceDocForMeta.getMetadata() != null && !sourceDocForMeta.getMetadata().isBlank()) {
+                try {
+                    JsonNode metaNode = objectMapper.readTree(sourceDocForMeta.getMetadata());
+                    if (metaNode.has("extractionGranularity")) {
+                        extractionGranularity = ExtractionGranularity.fromString(metaNode.get("extractionGranularity").asText());
+                    }
+                } catch (Exception e) {
+                    log.debug("[MRP Pipeline] Could not parse document metadata for granularity: {}", e.getMessage());
+                }
+            }
+            final String mapSystemPrompt = MrpProductionPrompts.buildMapSystemPrompt(extractionGranularity);
+            log.info("[MRP Pipeline] [Map Phase] Sử dụng độ mịn trích xuất: {}", extractionGranularity);
+
             List<CompletableFuture<SourceChunkExtract>> futures = new ArrayList<>();
             LlmProvider provider = llmFactory.getProvider("gemini");
             Semaphore mapConcurrencyGate = new Semaphore(4);
@@ -251,7 +268,7 @@ public class MrpPipelineService {
 
                     try {
                         mapConcurrencyGate.acquire();
-                        String mapSystemPrompt = MrpProductionPrompts.MAP_SYSTEM_PROMPT;
+                        // Uses dynamically configured mapSystemPrompt (effectively final)
 
                         log.info("[MRP Pipeline] [Map Phase] Đang gửi yêu cầu LLM trích xuất cho chunk {}...", index);
                         String response = callChatWithRetry(provider, mapSystemPrompt, chunkText, MAP_PHASE_SCHEMA, "mrp-map-" + documentId + "-" + index);
@@ -361,25 +378,60 @@ public class MrpPipelineService {
                 }
             }
 
-            // Reconcile with existing WikiPages via Slug & Workspace
+            // --- 3-TIER ENTITY RESOLUTION & SCOPED CANDIDATE DISCOVERY ---
             List<Map<String, Object>> planningItems = new ArrayList<>();
             Set<String> uniqueSubjects = new HashSet<>();
             uniqueSubjects.addAll(entityDescriptions.keySet());
             uniqueSubjects.addAll(conceptDescriptions.keySet());
 
-            List<WikiPage> existingPages = new ArrayList<>();
-            existingPages.addAll(wikiPageRepository.findByWorkspaceId(finalWorkspaceId));
-            if (!"ALL".equals(finalWorkspaceId) && !"GLOBAL".equals(finalWorkspaceId)) {
-                existingPages.addAll(wikiPageRepository.findByWorkspaceId("ALL"));
-                existingPages.addAll(wikiPageRepository.findByWorkspaceId("GLOBAL"));
+            Map<String, String> deterministicAliasMap = new LinkedHashMap<>();
+            Map<String, WikiPage> deterministicMatches = new HashMap<>();
+            Map<String, List<WikiPage>> candidatesBySubject = new LinkedHashMap<>();
+            Set<WikiPage> scopedPages = new LinkedHashSet<>();
+            Set<String> existingFolders = new HashSet<>();
+
+            for (String subject : uniqueSubjects) {
+                // Tier 1: Scoped candidate retrieval (pg_trgm native query + fallback)
+                List<WikiPage> candidates = findCandidatePages(finalWorkspaceId, subject, 5);
+                candidatesBySubject.put(subject, candidates);
+                scopedPages.addAll(candidates);
+
+                // Check exact slug match
+                String exactSlug = slugify(subject);
+                Optional<WikiPage> exactPage = wikiPageRepository.fetchBySlugAndWorkspaceId(exactSlug, finalWorkspaceId);
+                exactPage.ifPresent(p -> {
+                    scopedPages.add(p);
+                    deterministicMatches.put(subject, p);
+                    deterministicAliasMap.put(subject, p.getSlug());
+                });
+
+                // Tier 2: Deterministic Acronym and Synonym Matching
+                if (!deterministicMatches.containsKey(subject)) {
+                    for (WikiPage cand : candidates) {
+                        if (cand.getTitle() != null && TextSimilarityUtils.isAcronymMatch(subject, cand.getTitle())) {
+                            deterministicMatches.put(subject, cand);
+                            deterministicAliasMap.put(subject, cand.getSlug());
+                            log.info("[MRP Pipeline] [Entity Resolution] Acronym match found: '{}' ↔ '{}' (slug: {})",
+                                    subject, cand.getTitle(), cand.getSlug());
+                            break;
+                        } else if (cand.getTitle() != null && TextSimilarityUtils.areSynonymsOrAliases(subject, cand.getTitle())) {
+                            deterministicMatches.put(subject, cand);
+                            deterministicAliasMap.put(subject, cand.getSlug());
+                            log.info("[MRP Pipeline] [Entity Resolution] Synonym match found: '{}' ↔ '{}' (slug: {})",
+                                    subject, cand.getTitle(), cand.getSlug());
+                            break;
+                        }
+                    }
+                }
             }
 
+            // Build scoped <existing_pages> and <candidate_matches> XML
             StringBuilder existingPagesContext = new StringBuilder();
-            Set<String> existingFolders = new HashSet<>();
-            for (WikiPage page : existingPages) {
-                existingPagesContext.append(String.format("- ID: %d | [[%s]] = %s (Type: %s, Current Tags: %s)\n", 
-                    page.getId(), page.getSlug(), page.getTitle(), page.getPageType() != null ? page.getPageType().getValue() : "unknown", 
-                    page.getTags() != null ? page.getTags() : "None"));
+            for (WikiPage page : scopedPages) {
+                existingPagesContext.append(String.format("- ID: %d | [[%s]] = %s (Type: %s, Current Tags: %s)\n",
+                        page.getId(), page.getSlug(), page.getTitle(),
+                        page.getPageType() != null ? page.getPageType().getValue() : "unknown",
+                        page.getTags() != null ? page.getTags() : "None"));
                 if (page.getTags() != null && !page.getTags().trim().isEmpty()) {
                     for (String tag : page.getTags().split(",")) {
                         if (!tag.trim().isEmpty()) {
@@ -388,28 +440,55 @@ public class MrpPipelineService {
                     }
                 }
             }
+            if (existingPagesContext.length() == 0) {
+                existingPagesContext.append("(No matching existing pages found for extracted entities)\n");
+            }
+
+            StringBuilder candidateMatchesXml = new StringBuilder();
+            for (String subject : uniqueSubjects) {
+                List<WikiPage> candidates = candidatesBySubject.getOrDefault(subject, Collections.emptyList());
+                if (!candidates.isEmpty()) {
+                    candidateMatchesXml.append(String.format("  <entity name=\"%s\">\n", subject));
+                    for (WikiPage cand : candidates) {
+                        double sim = Math.max(
+                                TextSimilarityUtils.characterBigramJaccard(subject, cand.getTitle()),
+                                TextSimilarityUtils.isAcronymMatch(subject, cand.getTitle()) ? 0.95 : 0.0
+                        );
+                        String matchType = TextSimilarityUtils.isAcronymMatch(subject, cand.getTitle()) ? "Acronym" : "Similarity";
+                        candidateMatchesXml.append(String.format("    <candidate id=\"%d\" slug=\"%s\" title=\"%s\" similarity=\"%.2f\" matchType=\"%s\"/>\n",
+                                cand.getId(), cand.getSlug(), cand.getTitle(), sim, matchType));
+                    }
+                    candidateMatchesXml.append("  </entity>\n");
+                }
+            }
+            String candidateMatchesStr = candidateMatchesXml.length() > 0 ? candidateMatchesXml.toString() : "  <none/>\n";
             String existingFoldersContext = existingFolders.isEmpty() ? "None" : String.join(", ", existingFolders);
 
+            // Tier 3: Construct Initial Planning Items with Scoped Matches
             for (String subject : uniqueSubjects) {
-                String slug = slugify(subject);
-                Optional<WikiPage> existingPage = wikiPageRepository.fetchBySlugAndWorkspaceId(slug, finalWorkspaceId);
-
+                WikiPage matchedPage = deterministicMatches.get(subject);
                 Map<String, Object> planItem = new HashMap<>();
-                planItem.put("title", subject);
-                planItem.put("slug", slug);
-                
-                if (existingPage.isPresent()) {
+
+                if (matchedPage != null) {
+                    planItem.put("title", matchedPage.getTitle());
+                    planItem.put("slug", matchedPage.getSlug());
                     planItem.put("action", "UPDATE");
-                    planItem.put("wikiPageId", existingPage.get().getId());
-                    planItem.put("baseVersion", existingPage.get().getVersion());
+                    planItem.put("wikiPageId", matchedPage.getId());
+                    planItem.put("baseVersion", matchedPage.getVersion());
+                    planItem.put("aliases", List.of(subject));
+                    deterministicAliasMap.put(subject, matchedPage.getSlug());
                 } else {
+                    String slug = slugify(subject);
+                    planItem.put("title", subject);
+                    planItem.put("slug", slug);
                     planItem.put("action", "CREATE");
                     planItem.put("wikiPageId", null);
+                    deterministicAliasMap.put(subject, slug);
                 }
 
                 planItem.put("pageType", entityDescriptions.containsKey(subject) ? "entity" : "concept");
                 planItem.put("reason", String.format("Extracted from source document. Deduped & compiled."));
-                
+
                 List<String> claimsList = subjectClaims.getOrDefault(subject, new ArrayList<>());
                 if (claimsList.isEmpty()) {
                     String desc = entityDescriptions.containsKey(subject) ? entityDescriptions.get(subject) : conceptDescriptions.get(subject);
@@ -531,6 +610,10 @@ public class MrpPipelineService {
                     6. For each plan item, suggest "crossReferences" — an array of slugs of OTHER plan items that are closely related and should be [[wikilinked]] together.
                     7. If contradictions were found during extraction, include them in "reviewItems" for the relevant plan item so human reviewers can resolve them.
 
+                    <candidate_matches>
+                    %s
+                    </candidate_matches>
+
                     <existing_folders>
                     %s
                     </existing_folders>
@@ -554,7 +637,7 @@ public class MrpPipelineService {
                         "reviewItems": ["Contradiction: ..."]
                       }
                     ]
-                    """, existingFoldersContext, existingPagesContext.toString());
+                    """, candidateMatchesStr, existingFoldersContext, existingPagesContext.toString());
 
                 String reduceInput = rawItemsJson;
                 if (!contradictionsJson.isEmpty() || !recommendationsJson.isEmpty()) {
@@ -581,10 +664,54 @@ public class MrpPipelineService {
                 if (rootNode.isEmpty()) {
                     throw new RuntimeException("LLM response parsed to an empty JSON structure");
                 }
+
+                List<Map<String, Object>> parsedItems = parsePlanItems(planJson);
+                Map<String, String> finalAliasMap = new LinkedHashMap<>(deterministicAliasMap);
+
+                // If LLM returned aliasMap in an object wrapper, merge it
+                if (rootNode.isObject() && rootNode.has("aliasMap")) {
+                    try {
+                        Map<String, String> llmAliases = objectMapper.convertValue(
+                                rootNode.get("aliasMap"), new TypeReference<Map<String, String>>() {});
+                        if (llmAliases != null) {
+                            finalAliasMap.putAll(llmAliases);
+                        }
+                    } catch (Exception ex) {
+                        log.debug("[MRP Pipeline] Could not parse LLM aliasMap: {}", ex.getMessage());
+                    }
+                }
+
+                // Also populate aliases from each plan item
+                for (Map<String, Object> item : parsedItems) {
+                    String canonicalSlug = (String) item.get("slug");
+                    if (canonicalSlug != null) {
+                        String title = (String) item.get("title");
+                        if (title != null) {
+                            finalAliasMap.putIfAbsent(title, canonicalSlug);
+                        }
+                        Object aliasesObj = item.get("aliases");
+                        if (aliasesObj instanceof List<?> aliasList) {
+                            for (Object a : aliasList) {
+                                if (a != null) {
+                                    finalAliasMap.put(a.toString(), canonicalSlug);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Wrap into structured plan representation
+                Map<String, Object> planWrapper = new LinkedHashMap<>();
+                planWrapper.put("planItems", parsedItems);
+                planWrapper.put("aliasMap", finalAliasMap);
+                planJson = objectMapper.writeValueAsString(planWrapper);
             } catch (Exception e) {
                 log.error("[MRP Pipeline] [Reduce Phase] Gặp lỗi tối ưu hóa kế hoạch qua LLM, sử dụng cấu trúc thô: {}", e.getMessage());
                 try {
-                    planJson = objectMapper.writeValueAsString(planningItems);
+                    Map<String, Object> fallbackWrapper = new LinkedHashMap<>();
+                    fallbackWrapper.put("planItems", planningItems);
+                    fallbackWrapper.put("aliasMap", deterministicAliasMap);
+                    planJson = objectMapper.writeValueAsString(fallbackWrapper);
                 } catch (Exception ex) {
                     throw new RuntimeException("Failed to serialize planning items: " + ex.getMessage());
                 }
@@ -1084,9 +1211,30 @@ public class MrpPipelineService {
             }
         }
 
+        Map<String, String> aliasMap = parseAliasMap(plan.getPlanJson());
         Set<String> coveredTitles = planItems.stream()
                 .map(item -> ((String) item.getOrDefault("title", "")).trim().toLowerCase())
                 .collect(Collectors.toSet());
+        Set<String> coveredSlugs = planItems.stream()
+                .map(item -> ((String) item.getOrDefault("slug", "")).trim().toLowerCase())
+                .collect(Collectors.toSet());
+
+        // Any alias that maps to a covered slug is also covered
+        for (Map.Entry<String, String> entry : aliasMap.entrySet()) {
+            if (coveredSlugs.contains(entry.getValue().toLowerCase())) {
+                coveredTitles.add(entry.getKey().toLowerCase());
+            }
+        }
+
+        // Also add aliases defined inside plan items if any
+        for (Map<String, Object> item : planItems) {
+            Object aliasesObj = item.get("aliases");
+            if (aliasesObj instanceof List<?> aliasList) {
+                for (Object a : aliasList) {
+                    if (a != null) coveredTitles.add(a.toString().trim().toLowerCase());
+                }
+            }
+        }
 
         List<String> uncovered = mentionCounts.entrySet().stream()
                 .filter(e -> e.getValue() >= 3 && !coveredTitles.contains(e.getKey()))
@@ -1161,7 +1309,64 @@ public class MrpPipelineService {
 
     // --- UTILITIES ---
 
-    private List<Map<String, Object>> parsePlanItems(String planJson) {
+    /**
+     * Tier 1 candidate page discovery: finds candidate wiki pages via pg_trgm native query
+     * with graceful fallback to in-memory bigram Jaccard & acronym matching.
+     */
+    public List<WikiPage> findCandidatePages(String workspaceId, String candidateName, int limit) {
+        if (candidateName == null || candidateName.isBlank()) {
+            return Collections.emptyList();
+        }
+        try {
+            List<WikiPage> nativeResults = wikiPageRepository.findSimilarPagesByTitle(workspaceId, candidateName.trim(), 0.25, limit);
+            if (nativeResults != null && !nativeResults.isEmpty()) {
+                return nativeResults;
+            }
+        } catch (Exception e) {
+            log.debug("[MRP Pipeline] Native similarity query unavailable, falling back to memory matching: {}", e.getMessage());
+        }
+
+        // Fallback for H2 or environments without pg_trgm
+        try {
+            List<WikiPage> allPages = new ArrayList<>();
+            allPages.addAll(wikiPageRepository.findByWorkspaceId(workspaceId));
+            if (!"ALL".equals(workspaceId) && !"GLOBAL".equals(workspaceId)) {
+                allPages.addAll(wikiPageRepository.findByWorkspaceId("ALL"));
+            }
+
+            return allPages.stream()
+                    .filter(p -> p.getTitle() != null)
+                    .map(p -> Map.entry(p, Math.max(
+                            TextSimilarityUtils.characterBigramJaccard(candidateName, p.getTitle()),
+                            TextSimilarityUtils.isAcronymMatch(candidateName, p.getTitle()) ? 0.95 : 0.0
+                    )))
+                    .filter(entry -> entry.getValue() >= 0.25)
+                    .sorted((e1, e2) -> Double.compare(e2.getValue(), e1.getValue()))
+                    .limit(limit)
+                    .map(Map.Entry::getKey)
+                    .toList();
+        } catch (Exception ex) {
+            log.warn("[MRP Pipeline] Error during in-memory candidate resolution: {}", ex.getMessage());
+            return Collections.emptyList();
+        }
+    }
+
+    public Map<String, String> parseAliasMap(String planJson) {
+        if (planJson == null || planJson.isBlank()) {
+            return new HashMap<>();
+        }
+        try {
+            JsonNode rootNode = objectMapper.readTree(planJson);
+            if (rootNode.isObject() && rootNode.has("aliasMap")) {
+                return objectMapper.convertValue(rootNode.get("aliasMap"), new TypeReference<Map<String, String>>() {});
+            }
+        } catch (Exception e) {
+            log.debug("[MRP Pipeline] Could not parse aliasMap from planJson: {}", e.getMessage());
+        }
+        return new HashMap<>();
+    }
+
+    public List<Map<String, Object>> parsePlanItems(String planJson) {
         if (planJson == null || planJson.isBlank()) {
             return new ArrayList<>();
         }
