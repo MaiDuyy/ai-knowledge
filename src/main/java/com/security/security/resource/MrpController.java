@@ -3,6 +3,8 @@ package com.security.security.resource;
 import com.security.security.entity.SourceCompilationPlan;
 import com.security.security.entity.WikiPage;
 import com.security.security.entity.WikiPageDraft;
+import com.security.security.entity.WikiPageRevision;
+import com.security.security.repository.WikiPageRevisionRepository;
 import com.security.security.entity.enumeration.SecurityClassification;
 import com.security.security.entity.enumeration.SourceCompilationStatus;
 import com.security.security.entity.enumeration.WikiPageDraftStatus;
@@ -51,6 +53,7 @@ public class MrpController {
     private final WorkspaceServiceClient workspaceServiceClient;
     private final DocumentRepository documentRepository;
     private final ObjectMapper objectMapper;
+    private final WikiPageRevisionRepository wikiPageRevisionRepository;
 
     /**
      * Helper method to validate user membership in workspace
@@ -843,6 +846,89 @@ public class MrpController {
         checkPageAccess(page, perm);
         
         return ResponseEntity.ok(page);
+    }
+
+    /**
+     * Lấy danh sách lịch sử phiên bản của một trang Wiki theo ID.
+     * GET /api/mrp/wiki/{id}/revisions
+     */
+    @GetMapping("/wiki/{id}/revisions")
+    public ResponseEntity<List<WikiPageRevision>> getWikiPageRevisions(
+            @PathVariable Long id,
+            @RequestHeader(value = "x-user-id", defaultValue = "system-user") String userId,
+            @RequestHeader(value = "x-user-roles", required = false) String userRolesHeader,
+            @RequestHeader(value = "x-user-departments", required = false) String userDepartmentsHeader) {
+        log.info("[MrpController] Fetching revisions for wiki page ID: {} by user: {}", id, userId);
+        UserPermissionContext perm = PermissionUtils.parse(userRolesHeader, userDepartmentsHeader, objectMapper);
+
+        WikiPage page = wikiPageRepository.findById(id)
+                .orElseThrow(() -> new IllegalArgumentException("Wiki page not found with ID: " + id));
+
+        if (!perm.isAdmin()) {
+            validateWorkspaceAccess(userId, page.getWorkspaceId());
+        }
+        checkPageAccess(page, perm);
+
+        List<WikiPageRevision> revisions = wikiPageRevisionRepository.findByWikiPageIdOrderByRevisionNumberDesc(id);
+        return ResponseEntity.ok(revisions);
+    }
+
+    /**
+     * Xem chi tiết nội dung của một phiên bản cũ.
+     * GET /api/mrp/wiki/{id}/revisions/{revId}
+     */
+    @GetMapping("/wiki/{id}/revisions/{revId}")
+    public ResponseEntity<WikiPageRevision> getWikiPageRevisionDetail(
+            @PathVariable Long id,
+            @PathVariable Long revId,
+            @RequestHeader(value = "x-user-id", defaultValue = "system-user") String userId,
+            @RequestHeader(value = "x-user-roles", required = false) String userRolesHeader,
+            @RequestHeader(value = "x-user-departments", required = false) String userDepartmentsHeader) {
+        log.info("[MrpController] Fetching revision detail ID: {} for wiki page ID: {}", revId, id);
+        UserPermissionContext perm = PermissionUtils.parse(userRolesHeader, userDepartmentsHeader, objectMapper);
+
+        WikiPage page = wikiPageRepository.findById(id)
+                .orElseThrow(() -> new IllegalArgumentException("Wiki page not found with ID: " + id));
+
+        if (!perm.isAdmin()) {
+            validateWorkspaceAccess(userId, page.getWorkspaceId());
+        }
+        checkPageAccess(page, perm);
+
+        WikiPageRevision revision = wikiPageRevisionRepository.findById(revId)
+                .orElseThrow(() -> new IllegalArgumentException("Revision not found with ID: " + revId));
+
+        if (!revision.getWikiPageId().equals(id)) {
+            throw new IllegalArgumentException("Revision " + revId + " does not belong to wiki page " + id);
+        }
+
+        return ResponseEntity.ok(revision);
+    }
+
+    /**
+     * Khôi phục trang Wiki về một phiên bản chỉ định.
+     * POST /api/mrp/wiki/{id}/revert/{revisionNumber}
+     */
+    @PostMapping("/wiki/{id}/revert/{revisionNumber}")
+    public ResponseEntity<WikiPage> revertWikiPage(
+            @PathVariable Long id,
+            @PathVariable Integer revisionNumber,
+            @RequestHeader(value = "x-user-id", defaultValue = "system-user") String userId,
+            @RequestHeader(value = "x-user-roles", required = false) String userRolesHeader,
+            @RequestHeader(value = "x-user-departments", required = false) String userDepartmentsHeader) {
+        log.info("[MrpController] Reverting wiki page ID: {} to revision: {} by user: {}", id, revisionNumber, userId);
+        UserPermissionContext perm = PermissionUtils.parse(userRolesHeader, userDepartmentsHeader, objectMapper);
+
+        WikiPage page = wikiPageRepository.findById(id)
+                .orElseThrow(() -> new IllegalArgumentException("Wiki page not found with ID: " + id));
+
+        if (!perm.isAdmin()) {
+            validateWorkspaceAccess(userId, page.getWorkspaceId());
+        }
+        checkPageAccess(page, perm);
+
+        WikiPage restoredPage = wikiDraftService.revertWikiPage(id, revisionNumber, userId);
+        return ResponseEntity.ok(restoredPage);
     }
 
     /**

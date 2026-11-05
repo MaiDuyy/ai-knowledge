@@ -504,6 +504,31 @@ public class MrpPipelineService {
                 planningItems.add(planItem);
             }
 
+            // --- RETRACTION DETECTION (Task 8) ---
+            List<WikiPage> previouslyCompiledPages = wikiPageRepository.findBySourceDocumentId(documentId);
+            for (WikiPage prevPage : previouslyCompiledPages) {
+                if (prevPage.getPageType() != null && "source".equalsIgnoreCase(prevPage.getPageType().name())) {
+                    continue; // Skip source page itself
+                }
+                boolean stillExists = uniqueSubjects.stream()
+                        .anyMatch(subj -> subj.equalsIgnoreCase(prevPage.getTitle()) ||
+                                          TextSimilarityUtils.characterBigramJaccard(subj, prevPage.getTitle()) >= 0.85);
+                if (!stillExists) {
+                    Map<String, Object> retractItem = new HashMap<>();
+                    retractItem.put("title", prevPage.getTitle());
+                    retractItem.put("slug", prevPage.getSlug());
+                    retractItem.put("action", "RETRACT");
+                    retractItem.put("wikiPageId", prevPage.getId());
+                    retractItem.put("baseVersion", prevPage.getVersion());
+                    retractItem.put("pageType", prevPage.getPageType() != null ? prevPage.getPageType().name().toLowerCase() : "entity");
+                    retractItem.put("reason", "Claims removed or retracted from source document version.");
+                    retractItem.put("keyClaims", List.of("Tài liệu nguồn đã rút bỏ hoặc thay thế các khẳng định liên quan đến chủ đề: " + prevPage.getTitle()));
+                    planningItems.add(retractItem);
+                    log.info("[MRP Pipeline] [Reduce Phase] Generated RETRACT plan item for page ID: {} ('{}')",
+                            prevPage.getId(), prevPage.getTitle());
+                }
+            }
+
             // --- ADD SOURCE PLAN ITEM ---
             Optional<Document> existingDoc = documentRepository.findById(documentId);
             if (existingDoc.isPresent()) {
@@ -1060,9 +1085,21 @@ public class MrpPipelineService {
                     page.getContent(), claimsText, imageSection
             );
 
-            log.info("[MRP Pipeline] [Refine Phase] Trộn nội dung (Prompt Merge) cho trang ID: {}", wikiPageId);
+            log.info("[MRP Pipeline] [Refine Phase] Trộn/Rút bỏ nội dung (Action: {}) cho trang ID: {}", action, wikiPageId);
+            String effectiveMergePrompt = mergeSystemPrompt;
+            if ("RETRACT".equalsIgnoreCase(action)) {
+                effectiveMergePrompt = String.format("""
+                    You are an expert enterprise wiki compiler. Your task is to update an existing wiki page by RETRACTING obsolete claims that were removed or deprecated in the source document.
+                    
+                    RETRACTION DIRECTIVES:
+                    1. Review the original wiki content and identify claims or assertions associated with: [%s].
+                    2. Remove or revise those specific assertions so that outdated information is completely removed.
+                    3. Retain all other valid facts, structure, tables, and sections derived from other sources.
+                    4. Output ONLY the clean, updated markdown content.
+                    """, claimsText);
+            }
             String maskedUserContent = imageCodec.mask(userContent);
-            String maskedMergePrompt = imageCodec.mask(mergeSystemPrompt);
+            String maskedMergePrompt = imageCodec.mask(effectiveMergePrompt);
 
             String mergedContent = provider.streamChat(maskedMergePrompt, maskedUserContent, null, "mrp-merge-" + wikiPageId)
                      .collectList()
