@@ -70,3 +70,4 @@ class TextSimilarityUtilsTest {
         assertThat(TextSimilarityUtils.areSynonymsOrAliases("PostgreSQL", "MySQL")).isFalse();
     }
 }
+

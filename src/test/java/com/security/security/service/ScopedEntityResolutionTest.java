@@ -206,3 +206,4 @@ class ScopedEntityResolutionTest {
         verify(sourceCompilationPlanRepository, never()).save(any());
     }
 }
+

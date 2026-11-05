@@ -273,5 +273,63 @@ public class ModelContextHandleCodec {
     public static CodecSession createSession(List<Document> docs) {
         return new CodecSession(docs);
     }
-}
 
+    /**
+     * Specialized lightweight codec for masking/unmasking image://<uuid> handles
+     * during MRP Refine phase compilation.
+     */
+    public static class RefineImageCodec {
+        private final Map<String, String> uuidToWkimg = new HashMap<>();
+        private final Map<String, String> wkimgToUuid = new HashMap<>();
+        private int counter = 0;
+
+        public synchronized String mask(String text) {
+            if (text == null || text.isBlank()) return text;
+            Matcher m = IMAGE_UUID_PATTERN.matcher(text);
+            StringBuilder sb = new StringBuilder();
+            while (m.find()) {
+                String uuid = m.group(1);
+                String handle = uuidToWkimg.computeIfAbsent(uuid, u -> {
+                    String h = String.format("wkimg:%04d", ++counter);
+                    wkimgToUuid.put(h.toLowerCase(), u);
+                    return h;
+                });
+                m.appendReplacement(sb, handle);
+            }
+            m.appendTail(sb);
+            return sb.toString();
+        }
+
+        public synchronized String unmaskAndStripHallucinated(String text) {
+            if (text == null || text.isBlank()) return text;
+            Matcher m = WKIMG_PATTERN.matcher(text);
+            StringBuilder sb = new StringBuilder();
+            while (m.find()) {
+                String key = "wkimg:" + m.group(1).toLowerCase();
+                String uuid = wkimgToUuid.get(key);
+                if (uuid != null) {
+                    m.appendReplacement(sb, "image://" + uuid);
+                } else {
+                    // Unknown or hallucinated handle -> keep for fake image tag stripper
+                    m.appendReplacement(sb, m.group(0));
+                }
+            }
+            m.appendTail(sb);
+
+            String result = sb.toString();
+            return FAKE_IMAGE_TAG_PATTERN.matcher(result).replaceAll("");
+        }
+
+        public synchronized boolean hasHandles() {
+            return !uuidToWkimg.isEmpty();
+        }
+
+        public synchronized Map<String, String> getRegisteredHandles() {
+            return Collections.unmodifiableMap(wkimgToUuid);
+        }
+    }
+
+    public static RefineImageCodec createRefineCodec() {
+        return new RefineImageCodec();
+    }
+}

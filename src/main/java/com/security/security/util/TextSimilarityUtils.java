@@ -151,3 +151,4 @@ public final class TextSimilarityUtils {
         return characterBigramJaccard(name1, name2) >= 0.75;
     }
 }
+

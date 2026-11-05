@@ -11,6 +11,9 @@ import com.security.security.entity.enumeration.SecurityClassification;
 import com.security.security.entity.enumeration.WikiPageType;
 import com.security.security.repository.*;
 import com.security.security.util.TextSimilarityUtils;
+import com.security.security.util.MarkdownTableGuard;
+import com.security.security.util.ModelContextHandleCodec;
+import com.security.security.util.MarkdownLinkUtils;
 import com.security.security.provider.LlmFactory;
 import com.security.security.provider.LlmProvider;
 import lombok.extern.slf4j.Slf4j;
@@ -788,15 +791,25 @@ public class MrpPipelineService {
 
             log.info("[MRP Pipeline] [Refine Phase] Workspace được xác định để tạo Draft: {}", finalWorkspaceId);
 
-            // Build the list of available titles for wikilinks
+            // Build the list of available titles and title-to-slug mapping for wikilinks
             List<WikiPage> existingPages = wikiPageRepository.findByWorkspaceId(finalWorkspaceId);
             Set<String> allAvailableTitles = new HashSet<>();
+            Map<String, String> titleToSlug = new HashMap<>();
             for (Map<String, Object> item : planItems) {
                 String t = (String) item.get("title");
-                if (t != null) allAvailableTitles.add(t.trim());
+                String s = (String) item.get("slug");
+                if (t != null) {
+                    allAvailableTitles.add(t.trim());
+                    if (s != null) titleToSlug.put(t.trim().toLowerCase(), s.trim());
+                }
             }
             for (WikiPage p : existingPages) {
-                allAvailableTitles.add(p.getTitle().trim());
+                if (p.getTitle() != null) {
+                    allAvailableTitles.add(p.getTitle().trim());
+                    if (p.getSlug() != null) {
+                        titleToSlug.put(p.getTitle().trim().toLowerCase(), p.getSlug().trim());
+                    }
+                }
             }
             String availableTitlesList = allAvailableTitles.stream()
                 .map(t -> "\"" + t + "\"")
@@ -810,7 +823,7 @@ public class MrpPipelineService {
                 CompletableFuture<WikiPageDraft> future = CompletableFuture.supplyAsync(() -> {
                     try {
                         refineConcurrencyGate.acquire();
-                        return compileItemToDraft(item, plan, doc, finalWorkspaceId, userId, fullText, availableTitlesList, provider);
+                        return compileItemToDraft(item, plan, doc, finalWorkspaceId, userId, fullText, availableTitlesList, allAvailableTitles, titleToSlug, provider);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         log.error("[MRP Pipeline] [Refine Phase] Quá trình Refine bị gián đoạn: {}", ie.getMessage());
@@ -889,6 +902,8 @@ public class MrpPipelineService {
             String userId,
             String fullText,
             String availableTitlesList,
+            Set<String> allAvailableTitles,
+            Map<String, String> titleToSlug,
             LlmProvider provider) {
 
         String title = (String) item.get("title");
@@ -925,6 +940,7 @@ public class MrpPipelineService {
             ? keyClaims.stream().map(c -> "- " + c).collect(Collectors.joining("\n"))
             : "";
 
+        ModelContextHandleCodec.RefineImageCodec imageCodec = ModelContextHandleCodec.createRefineCodec();
         String generatedContent = "";
         Integer baseVersion = null;
 
@@ -1045,7 +1061,10 @@ public class MrpPipelineService {
             );
 
             log.info("[MRP Pipeline] [Refine Phase] Trộn nội dung (Prompt Merge) cho trang ID: {}", wikiPageId);
-            String mergedContent = provider.streamChat(mergeSystemPrompt, userContent, null, "mrp-merge-" + wikiPageId)
+            String maskedUserContent = imageCodec.mask(userContent);
+            String maskedMergePrompt = imageCodec.mask(mergeSystemPrompt);
+
+            String mergedContent = provider.streamChat(maskedMergePrompt, maskedUserContent, null, "mrp-merge-" + wikiPageId)
                      .collectList()
                      .map(list -> String.join("", list))
                      .block();
@@ -1055,11 +1074,24 @@ public class MrpPipelineService {
                 int maxInputLen = Math.max(page.getContent().length(), claimsText.length());
                 int minAcceptable = (int) (maxInputLen * 0.7);
                 if (mergedContent.length() < minAcceptable) {
-                    log.warn("[MRP Pipeline] [Refine Phase] Merge rejected for page ID {} due to truncation (size: {}, threshold: {}). Falling back to new claims.",
-                            wikiPageId, mergedContent.length(), minAcceptable);
+                    log.info("[MRP Pipeline] [Refine Phase] Merge output truncated (size: {} < {}), executing Multi-Round Continuation for page ID {}",
+                            mergedContent.length(), minAcceptable, wikiPageId);
+                    mergedContent = continueIfTruncated(provider, maskedMergePrompt, maskedUserContent, mergedContent, 2);
+                }
+
+                if (mergedContent.length() < minAcceptable) {
+                    log.warn("[MRP Pipeline] [Refine Phase] Merge still rejected for page ID {} after continuation. Falling back to new claims.", wikiPageId);
                     generatedContent = claimsText;
                 } else {
-                    generatedContent = mergedContent;
+                    // Task 5: Markdown Table Row Identity Guard
+                    MarkdownTableGuard.TableGuardResult tableResult = MarkdownTableGuard.guardAndRepair(page.getContent(), mergedContent);
+                    if (tableResult.violation()) {
+                        log.warn("[MRP Pipeline] [Refine Phase] MarkdownTableGuard restored {} lost rows in table for page ID {}",
+                                tableResult.lostRowCount(), wikiPageId);
+                        generatedContent = tableResult.content();
+                    } else {
+                        generatedContent = mergedContent;
+                    }
                 }
             } else {
                 generatedContent = claimsText;
@@ -1117,13 +1149,27 @@ public class MrpPipelineService {
             );
 
             log.info("[MRP Pipeline] [Refine Phase] Biên soạn trang mới: {}", title);
-            generatedContent = provider.streamChat(createSystemPrompt, userContent, null, "mrp-create-" + slug)
+            String maskedCreateUserContent = imageCodec.mask(userContent);
+            String maskedCreatePrompt = imageCodec.mask(createSystemPrompt);
+
+            generatedContent = provider.streamChat(maskedCreatePrompt, maskedCreateUserContent, null, "mrp-create-" + slug)
                     .collectList()
                     .map(list -> String.join("", list))
                     .block();
+
+            if (generatedContent != null && generatedContent.length() < 300 && claimsText.length() > 600) {
+                log.info("[MRP Pipeline] [Refine Phase] Create output short for '{}', attempting continuation", title);
+                generatedContent = continueIfTruncated(provider, maskedCreatePrompt, maskedCreateUserContent, generatedContent, 2);
+            }
         }
 
-        final String finalContent = generatedContent;
+        // Unmask image UUID handles and strip hallucinated handles
+        String unmaskedContent = imageCodec.unmaskAndStripHallucinated(generatedContent != null ? generatedContent : "");
+
+        // Task 6: Kích hoạt injectWikilinks với forbidden spans & Unicode word boundaries
+        String linkedContent = MarkdownLinkUtils.injectWikilinks(unmaskedContent, allAvailableTitles, titleToSlug);
+
+        final String finalContent = linkedContent;
         final Integer finalBaseVersion = baseVersion;
         final String finalTags = tagsString;
         final String finalPageType = normalizedPageType;
@@ -1426,68 +1472,51 @@ public class MrpPipelineService {
      * - Sorts titles longest-first to prevent partial overlaps (e.g. "BFI" clobbering "Baseflow Index (BFI)").
      * - Links each title at most once per document (first occurrence).
      */
-    private String injectWikilinks(String markdown, Set<String> titles) {
-        if (markdown == null || markdown.isBlank() || titles == null || titles.isEmpty()) {
-            return markdown == null ? "" : markdown;
-        }
+    /**
+     * Multi-Round Continuation for truncated LLM responses (up to maxRounds).
+     */
+    public String continueIfTruncated(LlmProvider provider, String systemPrompt, String originalInput, String partialOutput, int maxRounds) {
+        if (partialOutput == null || partialOutput.isBlank()) return partialOutput;
+        String current = partialOutput.trim();
 
-        // Split markdown into segments: code-fence zones (protected) vs linkable zones
-        // Pattern: ``` ... ``` blocks — we do NOT touch their contents
-        java.util.regex.Pattern codeFencePattern = java.util.regex.Pattern.compile("(?s)(```.*?```)");
-        java.util.regex.Matcher fenceMatcher = codeFencePattern.matcher(markdown);
+        for (int round = 1; round <= maxRounds; round++) {
+            int snippetStart = Math.max(0, current.length() - 300);
+            String tailSnippet = current.substring(snippetStart);
 
-        List<String> segments = new ArrayList<>();
-        List<Boolean> isCode = new ArrayList<>();
-        int lastEnd = 0;
-        while (fenceMatcher.find()) {
-            if (fenceMatcher.start() > lastEnd) {
-                segments.add(markdown.substring(lastEnd, fenceMatcher.start()));
-                isCode.add(false);
-            }
-            segments.add(fenceMatcher.group(1));
-            isCode.add(true);
-            lastEnd = fenceMatcher.end();
-        }
-        if (lastEnd < markdown.length()) {
-            segments.add(markdown.substring(lastEnd));
-            isCode.add(false);
-        }
+            String continuationUserPrompt = String.format("""
+                --- ORIGINAL INPUT CONTEXT ---
+                %s
 
-        // Sort titles by length descending — prevents shorter names from matching inside longer ones
-        List<String> sortedTitles = new ArrayList<>(titles);
-        sortedTitles.sort((a, b) -> b.length() - a.length());
+                --- ALREADY GENERATED PARTIAL MARKDOWN ---
+                [...prior content omitted...]
+                %s
 
-        // Track which titles have been linked (link each at most once total)
-        Set<String> linked = new HashSet<>();
+                [DIRECTIVE]: The generation was truncated due to token limit. Continue writing from the exact stopping point above.
+                Do NOT repeat the already generated text. Output ONLY the remainder of the markdown content.
+                """, originalInput, tailSnippet);
 
-        // Process each non-code segment
-        for (int si = 0; si < segments.size(); si++) {
-            if (Boolean.TRUE.equals(isCode.get(si))) continue;
+            try {
+                String continuation = provider.streamChat(systemPrompt, continuationUserPrompt, null, "mrp-cont-round-" + round)
+                        .collectList()
+                        .map(list -> String.join("", list))
+                        .block();
 
-            String seg = segments.get(si);
-            for (String title : sortedTitles) {
-                if (linked.contains(title) || title.isBlank() || title.length() < 3) continue;
-
-                // Escape special regex chars in title for pattern matching
-                String escaped = java.util.regex.Pattern.quote(title);
-                // Match the title only when it is NOT already inside [[...]]
-                // Negative lookbehind: not preceded by [[
-                // Negative lookahead: not followed by ]]
-                java.util.regex.Pattern titlePattern = java.util.regex.Pattern.compile(
-                    "(?<!\\[\\[)(?<!\\[)" + escaped + "(?!\\]\\])(?!\\])",
-                    java.util.regex.Pattern.CASE_INSENSITIVE
-                );
-                java.util.regex.Matcher m = titlePattern.matcher(seg);
-                if (m.find()) {
-                    // Replace only the FIRST occurrence in the entire document
-                    seg = m.replaceFirst("[[" + title + "]]");
-                    linked.add(title);
+                if (continuation != null && !continuation.isBlank()) {
+                    current = current + "\n" + continuation.trim();
+                    log.info("[MRP Pipeline] [Continuation] Round {} added {} characters", round, continuation.trim().length());
+                } else {
+                    break;
                 }
+            } catch (Exception e) {
+                log.warn("[MRP Pipeline] [Continuation] Round {} failed: {}", round, e.getMessage());
+                break;
             }
-            segments.set(si, seg);
         }
+        return current;
+    }
 
-        return String.join("", segments);
+    public String injectWikilinks(String markdown, Set<String> titles) {
+        return MarkdownLinkUtils.injectWikilinks(markdown, titles, null);
     }
 
     private String slugify(String title) {

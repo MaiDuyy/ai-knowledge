@@ -565,9 +565,14 @@ public class WikiDraftService {
                 for (java.util.Map.Entry<String, String> entry : titleToSlug.entrySet()) {
                     String titleKey = entry.getKey();   // already lowercase
                     String targetSlug = entry.getValue();
-                    // Skip very short titles (high false-positive rate) and self-references
-                    if (titleKey.length() < 5 || targetSlug.equals(fromSlug)) continue;
-                    if (contentForMention.contains(titleKey)) {
+                    // Skip empty/short titles and self-references
+                    if (titleKey.length() < 3 || targetSlug.equals(fromSlug)) continue;
+                    // Match whole-word boundary using Unicode word boundary regex
+                    java.util.regex.Pattern boundaryPattern = java.util.regex.Pattern.compile(
+                            "(?<![\\p{L}\\p{N}_])" + java.util.regex.Pattern.quote(titleKey) + "(?![\\p{L}\\p{N}_])",
+                            java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.UNICODE_CASE
+                    );
+                    if (boundaryPattern.matcher(contentForMention).find()) {
                         uniqueSlugs.add(targetSlug);
                     }
                 }

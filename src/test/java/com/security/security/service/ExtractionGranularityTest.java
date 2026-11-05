@@ -51,3 +51,4 @@ class ExtractionGranularityTest {
         assertThat(MrpProductionPrompts.MAP_SYSTEM_PROMPT).isEqualTo(prompt);
     }
 }
+
