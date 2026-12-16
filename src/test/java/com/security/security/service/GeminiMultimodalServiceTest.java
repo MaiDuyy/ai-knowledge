@@ -9,11 +9,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.ai.chat.metadata.ChatResponseMetadata;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.Generation;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.prompt.Prompt;
+import org.springframework.ai.google.genai.GoogleGenAiChatOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 
@@ -21,6 +23,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -120,7 +123,7 @@ class GeminiMultimodalServiceTest {
 
             assertThat(result).isEqualTo("# Cached DB Content");
             verifyNoInteractions(chatModel);
-            verify(redisTemplate.opsForValue(), times(1)).set(startsWith("ocr:hash:"), eq("# Cached DB Content"), any());
+            verify(redisTemplate.opsForValue(), times(1)).set(startsWith("ocr:hash:"), eq("# Cached DB Content"), any(Duration.class));
         } finally {
             Files.deleteIfExists(tempImage);
         }
@@ -142,7 +145,9 @@ class GeminiMultimodalServiceTest {
             Generation mockGeneration = mock(Generation.class);
             AssistantMessage mockOutput = mock(AssistantMessage.class);
 
+            when(chatModel.getOptions()).thenReturn(GoogleGenAiChatOptions.builder().build());
             when(chatModel.call(any(Prompt.class))).thenReturn(mockResponse);
+            when(mockResponse.getMetadata()).thenReturn(ChatResponseMetadata.builder().build());
             when(mockResponse.getResult()).thenReturn(mockGeneration);
             when(mockGeneration.getOutput()).thenReturn(mockOutput);
             when(mockOutput.getText()).thenReturn("# OCR Image Content");
@@ -151,7 +156,7 @@ class GeminiMultimodalServiceTest {
 
             assertThat(result).isEqualTo("# OCR Image Content");
             verify(chatModel, times(1)).call(any(Prompt.class));
-            verify(valueOperations, times(1)).set(startsWith("ocr:hash:"), eq("# OCR Image Content"), any());
+            verify(valueOperations, times(1)).set(startsWith("ocr:hash:"), eq("# OCR Image Content"), any(Duration.class));
         } finally {
             Files.deleteIfExists(tempImage);
         }

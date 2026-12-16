@@ -1,6 +1,7 @@
 package com.security.security.service.tika;
 
 import lombok.extern.slf4j.Slf4j;
+import org.apache.tika.io.TikaInputStream;
 import org.apache.tika.metadata.Metadata;
 import org.apache.tika.parser.AutoDetectParser;
 import org.apache.tika.parser.ParseContext;
@@ -74,7 +75,8 @@ public class TikaHtmlExtractor {
         pdfConfig.setDetectAngles(false);           // we don't do rotation correction
         context.set(PDFParserConfig.class, pdfConfig);
 
-        try (InputStream stream = resource.getInputStream()) {
+        try (InputStream rawStream = resource.getInputStream();
+             TikaInputStream stream = TikaInputStream.get(rawStream, metadata)) {
             parser.parse(stream, handler, metadata, context);
         }
 

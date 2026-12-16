@@ -12,6 +12,7 @@ import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
 import org.apache.pdfbox.pdmodel.font.PDType1Font;
+import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -149,7 +150,7 @@ class ImageChunkIndexingTest {
             doc.addPage(page1);
             try (PDPageContentStream cos = new PDPageContentStream(doc, page1)) {
                 cos.beginText();
-                cos.setFont(PDType1Font.HELVETICA_BOLD, 12);
+                cos.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA_BOLD), 12);
                 cos.newLineAtOffset(50, 700);
                 cos.showText("Trang 1: Chinh sach an toan bao mat thong tin cong ty");
                 cos.endText();
@@ -159,7 +160,7 @@ class ImageChunkIndexingTest {
             doc.addPage(page2);
             try (PDPageContentStream cos = new PDPageContentStream(doc, page2)) {
                 cos.beginText();
-                cos.setFont(PDType1Font.HELVETICA, 12);
+                cos.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 12);
                 cos.newLineAtOffset(50, 700);
                 cos.showText("Trang 2: Quy trinh cap phat VPN va mat khau tam thoi");
                 cos.endText();

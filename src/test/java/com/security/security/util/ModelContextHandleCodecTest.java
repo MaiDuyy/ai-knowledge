@@ -135,5 +135,60 @@ class ModelContextHandleCodecTest {
         String flushed = decoder.flush();
         assertThat(flushed).isEmpty();
     }
-}
 
+    @Test
+    @DisplayName("RefineImageCodec masks image://<uuid> to compact handles and unmasks them")
+    void testRefineImageCodecMaskAndUnmask() {
+        ModelContextHandleCodec.RefineImageCodec codec = ModelContextHandleCodec.createRefineCodec();
+
+        String uuid1 = "12345678-1234-1234-1234-123456789abc";
+        String uuid2 = "abcdef12-abcd-abcd-abcd-abcdef123456";
+
+        String input = String.format("""
+                Here is an architecture diagram:
+                ![Architecture](image://%s)
+
+                And the database schema:
+                ![Database](image://%s)
+
+                Re-mention of architecture:
+                ![Architecture again](image://%s)
+                """, uuid1, uuid2, uuid1);
+
+        String masked = codec.mask(input);
+
+        // Masked must not contain the long UUIDs
+        assertThat(masked).doesNotContain(uuid1);
+        assertThat(masked).doesNotContain(uuid2);
+
+        // Masked should contain wkimg:0001 and wkimg:0002
+        assertThat(masked).contains("![Architecture](wkimg:0001)");
+        assertThat(masked).contains("![Database](wkimg:0002)");
+        assertThat(masked).contains("![Architecture again](wkimg:0001)");
+
+        // Unmasking restores the original UUIDs exactly
+        String unmasked = codec.unmaskAndStripHallucinated(masked);
+        assertThat(unmasked).contains("![Architecture](image://" + uuid1 + ")");
+        assertThat(unmasked).contains("![Database](image://" + uuid2 + ")");
+        assertThat(unmasked).contains("![Architecture again](image://" + uuid1 + ")");
+    }
+
+    @Test
+    @DisplayName("RefineImageCodec strips hallucinated image tags")
+    void testRefineImageCodecStripFakeTags() {
+        ModelContextHandleCodec.RefineImageCodec codec = ModelContextHandleCodec.createRefineCodec();
+
+        String registeredUuid = "12345678-1234-1234-1234-123456789abc";
+        codec.mask("![Valid](image://" + registeredUuid + ")");
+
+        String llmOutput = """
+                # Page Summary
+                ![Valid](wkimg:0001)
+                ![Fake](wkimg:9999)
+                """;
+
+        String cleaned = codec.unmaskAndStripHallucinated(llmOutput);
+        assertThat(cleaned).contains("![Valid](image://" + registeredUuid + ")");
+        assertThat(cleaned).doesNotContain("wkimg:9999");
+    }
+}

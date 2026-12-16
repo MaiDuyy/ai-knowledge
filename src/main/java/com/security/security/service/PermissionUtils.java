@@ -82,7 +82,8 @@ public final class PermissionUtils {
             return true;
         }
 
-        // STEP 3: Guest check
+        // STEP 3: Guest check (fail-closed: HEAD-restricted resources are never accessible to guests)
+        boolean isHeadRestricted = allowedRoles != null && "HEAD".equalsIgnoreCase(allowedRoles.trim());
         boolean isGuest = false;
         if (roles != null && roles.contains("EXTERNAL_GUEST")) {
             isGuest = true;
@@ -91,15 +92,10 @@ public final class PermissionUtils {
             isGuest = true;
         }
         if (isGuest) {
-            return SecurityClassification.PUBLIC == securityClassification;
+            return !isHeadRestricted && SecurityClassification.PUBLIC == securityClassification;
         }
 
-        // STEP 4: Public resources are accessible to all authenticated non-guests
-        if (securityClassification == null || SecurityClassification.PUBLIC == securityClassification) {
-            return true;
-        }
-
-        // STEP 5: Department & Role check
+        // Collect user's department roles before classification checks so HEAD-only gates fail closed
         List<String> deptIdsWhereHead = new ArrayList<>();
         List<String> deptIdsWhereMember = new ArrayList<>();
         List<RAGQueryPayload.DepartmentRole> userDepts = context.getUserDepartments();
@@ -119,19 +115,31 @@ public final class PermissionUtils {
         }
 
         boolean hasHeadRole = !deptIdsWhereHead.isEmpty();
-        if ("HEAD".equalsIgnoreCase(allowedRoles) && !hasHeadRole) {
-            return false;
+        String pageDeptId = ScopeNormalizer.normalizeDepartment(resourceDepartmentId);
+
+        // STEP 4: Fail-closed HEAD gate — overrides PUBLIC or missing classification
+        if (isHeadRestricted) {
+            if (!hasHeadRole) {
+                return false;
+            }
+            if (!"ALL".equals(pageDeptId) && !"GLOBAL".equals(pageDeptId)) {
+                return deptIdsWhereHead.contains(pageDeptId);
+            }
+            // Global HEAD-restricted resources still respect Step 5/6 classification checks
+            // (so global RESTRICTED/CONFIDENTIAL pages remain Admin-only).
         }
 
-        String pageDeptId = ScopeNormalizer.normalizeDepartment(resourceDepartmentId);
+        // STEP 5: Public resources (not HEAD-restricted) are accessible to authenticated non-guests
+        if (securityClassification == null || SecurityClassification.PUBLIC == securityClassification) {
+            return true;
+        }
+
+        // STEP 6: Department check for non-HEAD-restricted resources
         if (!"ALL".equals(pageDeptId) && !"GLOBAL".equals(pageDeptId)) {
             if (deptIdsWhereHead.contains(pageDeptId)) {
                 return true;
             }
-            if (deptIdsWhereMember.contains(pageDeptId) && !"HEAD".equalsIgnoreCase(allowedRoles)) {
-                return true;
-            }
-            return false;
+            return deptIdsWhereMember.contains(pageDeptId);
         }
 
         // STEP 6: Global/All department non-public classification check

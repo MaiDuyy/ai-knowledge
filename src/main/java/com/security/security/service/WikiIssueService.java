@@ -22,6 +22,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
 @Service
@@ -61,6 +62,13 @@ public class WikiIssueService {
     public List<WikiIssueDTO> getIssuesByPage(String slug, String workspaceId) {
         return wikiIssueRepository.findByWikiPageSlugAndWorkspaceId(slug, workspaceId)
                 .stream().map(this::toDTO).collect(Collectors.toList());
+    }
+
+    public Optional<WikiIssueDTO> getIssueById(Long issueId) {
+        if (issueId == null) {
+            return Optional.empty();
+        }
+        return wikiIssueRepository.findById(issueId).map(this::toDTO);
     }
 
     public List<WikiIssueDTO> getAllIssues(String workspaceId, String statusFilter) {

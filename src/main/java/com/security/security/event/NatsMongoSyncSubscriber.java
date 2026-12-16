@@ -34,7 +34,7 @@ import java.util.concurrent.ConcurrentHashMap;
 @RequiredArgsConstructor
 public class NatsMongoSyncSubscriber {
 
-    private static final String STATUS_SUBJECT = "ai.document.status";
+    private static final String STATUS_SUBJECT = "document.status.updated";
     private static final String WIKI_SUBJECT = "ai.wiki.published";
 
     private final ObjectProvider<Connection> natsConnectionProvider;
@@ -97,8 +97,9 @@ public class NatsMongoSyncSubscriber {
         try {
             String raw = new String(msg.getData());
             JsonNode root = objectMapper.readTree(raw);
-            String status = root.has("status") ? root.get("status").asText() : "";
-            Long documentId = root.has("documentId") ? root.get("documentId").asLong() : null;
+            JsonNode payload = root.has("payload") ? root.get("payload") : root;
+            String status = payload.has("status") ? payload.get("status").asText() : "";
+            Long documentId = payload.has("documentId") ? payload.get("documentId").asLong() : null;
 
             if ("COMPLETED".equalsIgnoreCase(status) && documentId != null) {
                 String idempotencyKey = documentId + ":completed";

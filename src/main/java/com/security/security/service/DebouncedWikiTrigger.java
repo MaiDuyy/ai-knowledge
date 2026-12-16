@@ -2,7 +2,10 @@ package com.security.security.service;
 
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import jakarta.annotation.PostConstruct;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
+import java.util.Set;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -37,6 +40,9 @@ public class DebouncedWikiTrigger {
     private static final int MAX_BATCH_SIZE = 5;
     private static final Duration LOCK_TTL = Duration.ofMinutes(10);
     private static final String LOCK_PREFIX = "wiki:compile:lock:";
+    private static final String QUEUE_PREFIX = "mrp:debounce:queue:";
+
+    private final ObjectProvider<PostProcessingCoordinator> postProcessingCoordinatorProvider;
 
     private final ConcurrentHashMap<String, ConcurrentLinkedQueue<PendingDoc>> pendingByWorkspace = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> lastEnqueueTime = new ConcurrentHashMap<>();
@@ -50,9 +56,11 @@ public class DebouncedWikiTrigger {
 
     public DebouncedWikiTrigger(
             Optional<StringRedisTemplate> redisTemplate,
-            MrpPipelineService mrpPipelineService) {
+            MrpPipelineService mrpPipelineService,
+            ObjectProvider<PostProcessingCoordinator> postProcessingCoordinatorProvider) {
         this.redisTemplate = redisTemplate.orElse(null);
         this.mrpPipelineService = mrpPipelineService;
+        this.postProcessingCoordinatorProvider = postProcessingCoordinatorProvider;
         if (this.redisTemplate == null) {
             log.warn("[WikiTrigger] StringRedisTemplate unavailable — using in-memory locks (single-instance only)");
         }
@@ -67,6 +75,16 @@ public class DebouncedWikiTrigger {
                 .add(new PendingDoc(documentId, userId));
 
         lastEnqueueTime.put(wsKey, System.currentTimeMillis());
+
+        if (redisTemplate != null) {
+            try {
+                String payload = documentId + ":" + (userId != null ? userId : "");
+                redisTemplate.opsForList().rightPush(QUEUE_PREFIX + wsKey, payload);
+                redisTemplate.expire(QUEUE_PREFIX + wsKey, Duration.ofHours(24));
+            } catch (Exception e) {
+                log.warn("[WikiTrigger] Failed to persist pending doc to Redis queue: {}", e.getMessage());
+            }
+        }
 
         scheduler.schedule(() -> tryFlush(wsKey), DEBOUNCE_SECONDS, TimeUnit.SECONDS);
     }
@@ -103,10 +121,18 @@ public class DebouncedWikiTrigger {
             log.info("[WikiTrigger] Flushing batch of {} docs for workspace={}", batch.size(), workspaceId);
 
             for (PendingDoc pd : batch) {
+                if (redisTemplate != null) {
+                    try {
+                        redisTemplate.opsForList().leftPop(QUEUE_PREFIX + workspaceId);
+                    } catch (Exception e) {
+                        log.warn("[WikiTrigger] Failed to pop doc from Redis queue: {}", e.getMessage());
+                    }
+                }
                 try {
                     mrpPipelineService.initiateCompile(pd.documentId, workspaceId, pd.userId, true);
                 } catch (Exception e) {
                     log.error("[WikiTrigger] Wiki compile failed for doc={}: {}", pd.documentId, e.getMessage());
+                    postProcessingCoordinatorProvider.ifAvailable(c -> c.decrementAndCheckCompletion(pd.documentId));
                 }
             }
 
@@ -150,6 +176,37 @@ public class DebouncedWikiTrigger {
             }
         }
         localLocks.remove(lockKey);
+    }
+
+    @PostConstruct
+    public void recoverPendingQueuesFromRedis() {
+        if (redisTemplate == null) return;
+        try {
+            Set<String> keys = redisTemplate.keys(QUEUE_PREFIX + "*");
+            if (keys == null || keys.isEmpty()) return;
+            for (String key : keys) {
+                String wsKey = key.substring(QUEUE_PREFIX.length());
+                List<String> items = redisTemplate.opsForList().range(key, 0, -1);
+                if (items != null && !items.isEmpty()) {
+                    ConcurrentLinkedQueue<PendingDoc> queue = pendingByWorkspace.computeIfAbsent(wsKey, k -> new ConcurrentLinkedQueue<>());
+                    for (String item : items) {
+                        String[] parts = item.split(":", 2);
+                        try {
+                            Long docId = Long.valueOf(parts[0]);
+                            String userId = parts.length > 1 && !parts[1].isBlank() ? parts[1] : null;
+                            queue.add(new PendingDoc(docId, userId));
+                        } catch (NumberFormatException nfe) {
+                            log.warn("[WikiTrigger] Skipping malformed doc item in Redis: {}", item);
+                        }
+                    }
+                    log.info("[WikiTrigger] Recovered {} pending docs for workspace={} from Redis queue", items.size(), wsKey);
+                    lastEnqueueTime.put(wsKey, System.currentTimeMillis());
+                    scheduler.schedule(() -> tryFlush(wsKey), 5, TimeUnit.SECONDS);
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[WikiTrigger] Error recovering pending queues from Redis: {}", e.getMessage());
+        }
     }
 
     private record PendingDoc(Long documentId, String userId) {}

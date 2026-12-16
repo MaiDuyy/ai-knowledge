@@ -5,6 +5,8 @@ import com.security.security.repository.DocumentRepository;
 import com.security.security.repository.SourceCompilationPlanRepository;
 import com.security.security.repository.WikiPageDraftRepository;
 import com.security.security.repository.WikiPageRepository;
+import com.security.security.repository.WikiPageRevisionRepository;
+import com.security.security.entity.WikiPageRevision;
 import com.security.security.service.MrpPipelineService;
 import com.security.security.service.WikiDraftService;
 import com.security.security.client.WorkspaceServiceClient;
@@ -48,6 +50,8 @@ class MrpControllerTest {
     private WorkspaceServiceClient workspaceServiceClient;
     @Mock
     private DocumentRepository documentRepository;
+    @Mock
+    private WikiPageRevisionRepository wikiPageRevisionRepository;
     
     @Spy
     private ObjectMapper objectMapper = new ObjectMapper();
@@ -223,7 +227,7 @@ class MrpControllerTest {
         ResponseEntity<SourceCompilationPlan> response = mrpController.compileDocument(
                 documentId, workspaceId, autoApprove, userId, "WORKSPACE_MEMBER", null);
 
-        assertThat(response.getStatusCodeValue()).isEqualTo(202);
+        assertThat(response.getStatusCode().value()).isEqualTo(202);
         assertThat(response.getBody()).isNotNull();
         assertThat(response.getBody().getStatus()).isEqualTo(com.security.security.entity.enumeration.SourceCompilationStatus.PROCESSING);
     }
@@ -274,7 +278,7 @@ class MrpControllerTest {
         // Execute
         ResponseEntity<?> response = mrpController.getWikiGraph(workspaceId, userId, userRoles, null);
 
-        assertThat(response.getStatusCodeValue()).isEqualTo(200);
+        assertThat(response.getStatusCode().value()).isEqualTo(200);
         com.security.security.dto.WikiGraphDto body = (com.security.security.dto.WikiGraphDto) response.getBody();
         assertThat(body).isNotNull();
         
@@ -288,6 +292,66 @@ class MrpControllerTest {
         assertThat(body.getEdges().get(0).getFrom()).isEqualTo("slug-1");
         assertThat(body.getEdges().get(0).getTo()).isEqualTo("slug-2");
     }
+
+    @Test
+    @DisplayName("Should return list of wiki revisions for page")
+    void testGetWikiPageRevisions() {
+        WikiPage page = WikiPage.builder()
+                .id(1L)
+                .title("Doc 1")
+                .slug("doc-1")
+                .workspaceId("workspace-1")
+                .allowedRoles("ALL")
+                .build();
+
+        WikiPageRevision rev1 = WikiPageRevision.builder()
+                .id(101L)
+                .wikiPageId(1L)
+                .revisionNumber(1)
+                .title("Doc 1 V1")
+                .build();
+
+        Mockito.when(wikiPageRepository.findById(1L)).thenReturn(java.util.Optional.of(page));
+        Mockito.when(workspaceServiceClient.getWorkspace("workspace-1", "user-1"))
+                .thenReturn(java.util.Map.of("id", (Object) "workspace-1"));
+        Mockito.when(wikiPageRevisionRepository.findByWikiPageIdOrderByRevisionNumberDesc(1L))
+                .thenReturn(java.util.List.of(rev1));
+
+        ResponseEntity<java.util.List<WikiPageRevision>> resp = mrpController.getWikiPageRevisions(
+                1L, "user-1", "[\"MEMBER\"]", "[]");
+
+        assertThat(resp.getStatusCode().value()).isEqualTo(200);
+        assertThat(resp.getBody()).hasSize(1);
+        assertThat(resp.getBody().get(0).getRevisionNumber()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("Should revert wiki page via controller")
+    void testRevertWikiPageController() {
+        WikiPage page = WikiPage.builder()
+                .id(1L)
+                .title("Doc 1")
+                .slug("doc-1")
+                .workspaceId("workspace-1")
+                .allowedRoles("ALL")
+                .build();
+
+        WikiPage restoredPage = WikiPage.builder()
+                .id(1L)
+                .title("Doc 1 V1")
+                .slug("doc-1")
+                .version(2)
+                .build();
+
+        Mockito.when(wikiPageRepository.findById(1L)).thenReturn(java.util.Optional.of(page));
+        Mockito.when(workspaceServiceClient.getWorkspace("workspace-1", "user-1"))
+                .thenReturn(java.util.Map.of("id", (Object) "workspace-1"));
+        Mockito.when(wikiDraftService.revertWikiPage(1L, 1, "user-1")).thenReturn(restoredPage);
+
+        ResponseEntity<WikiPage> resp = mrpController.revertWikiPage(
+                1L, 1, "user-1", "[\"MEMBER\"]", "[]");
+
+        assertThat(resp.getStatusCode().value()).isEqualTo(200);
+        assertThat(resp.getBody().getVersion()).isEqualTo(2);
+    }
 }
-
-

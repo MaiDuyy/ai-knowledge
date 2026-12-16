@@ -14,6 +14,7 @@ import com.security.security.service.PermissionUtils;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.web.bind.annotation.*;
@@ -92,8 +93,8 @@ public class ChatController {
     /**
      * Send message and get streaming response (RAG)
      */
-     @PostMapping(value = "/messages", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public Flux<String> chat(
+    @PostMapping(value = "/messages", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public Flux<ServerSentEvent<String>> chat(
             @RequestBody ChatRequest request,
             @RequestHeader(value = "x-user-id", defaultValue = "system-user") String userId,
             @RequestHeader(value = "x-user-role", required = false) String role,
@@ -102,7 +103,6 @@ public class ChatController {
             @RequestHeader(value = "x-workspace-id", required = false) String workspaceId,
             @RequestHeader(value = "x-rag-scope", required = false) String ragScope,
             @RequestHeader(value = "x-user-departments", required = false) String userDepartmentsJson) {
-
 
         // Verify conversation belongs to user
         conversationService.getConversation(request.getConversationId(), userId);
@@ -142,7 +142,7 @@ public class ChatController {
 
         // Sanitize workspaceId for regular user
         String resolvedWorkspaceId = workspaceId;
-        if (resolvedWorkspaceId == null || resolvedWorkspaceId.isBlank() || "all".equalsIgnoreCase(resolvedWorkspaceId) || "GLOBAL".equalsIgnoreCase(resolvedWorkspaceId)) {
+        if ("ALL".equals(com.security.security.service.ScopeNormalizer.normalizeWorkspace(resolvedWorkspaceId))) {
             if (hasHeadRole) {
                 resolvedWorkspaceId = "ALL";
             } else {
@@ -166,7 +166,8 @@ public class ChatController {
                     userId,
                     permissions
             );
-            return stream.doFinally(signalType -> llmRateLimiterService.releaseChat());
+            return SseStreamHelper.wrapWithHeartbeatAndError(stream, objectMapper, "ChatController")
+                    .doFinally(signalType -> llmRateLimiterService.releaseChat());
         } catch (Exception e) {
             llmRateLimiterService.releaseChat();
             throw e;
@@ -178,7 +179,7 @@ public class ChatController {
      */
     @PostMapping(value = "/admin/messages", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     @org.springframework.security.access.prepost.PreAuthorize("hasAnyRole('ADMIN', 'SUPER_ADMIN')")
-    public Flux<String> adminChat(
+    public Flux<ServerSentEvent<String>> adminChat(
             @RequestBody ChatRequest request,
             @RequestHeader(value = "x-user-id", defaultValue = "system-user") String userId,
             @RequestHeader(value = "x-user-role", required = false) String role,
@@ -232,7 +233,8 @@ public class ChatController {
                     userId,
                     permissions
             );
-            return stream.doFinally(signalType -> llmRateLimiterService.releaseChat());
+            return SseStreamHelper.wrapWithHeartbeatAndError(stream, objectMapper, "ChatController Admin")
+                    .doFinally(signalType -> llmRateLimiterService.releaseChat());
         } catch (Exception e) {
             llmRateLimiterService.releaseChat();
             throw e;

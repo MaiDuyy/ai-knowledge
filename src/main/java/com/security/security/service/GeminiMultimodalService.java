@@ -4,7 +4,11 @@ import com.security.security.entity.OcrResult;
 import com.security.security.entity.enumeration.OcrStatus;
 import com.security.security.repository.OcrResultRepository;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDPage;
+import org.apache.pdfbox.pdmodel.PDResources;
+import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.rendering.ImageType;
 import org.apache.pdfbox.rendering.PDFRenderer;
 import org.apache.pdfbox.text.PDFTextStripper;
@@ -110,27 +114,8 @@ public class GeminiMultimodalService {
     }
 
     private ChatModel getEffectiveChatModel() {
-        String dbKey = configService.getOrNull(AppConfigService.LLM_API_KEY_KEY);
-        boolean useDbKey = dbKey != null && !dbKey.isBlank() && !dbKey.equals(defaultApiKey);
-
-        if (useDbKey) {
-            log.debug("[GeminiMultimodalService] Using DB api-key override");
-
-            Client genAiClient = Client.builder()
-                    .apiKey(dbKey)
-                    .build();
-
-            GoogleGenAiChatOptions options = GoogleGenAiChatOptions.builder()
-                    .model(geminiModel)
-                    .temperature(0.0)
-                    .build();
-
-            return GoogleGenAiChatModel.builder()
-                    .genAiClient(genAiClient)
-                    .defaultOptions(options)
-                    .build();
-        }
-
+        // Primary ChatModel bean is wrapped by FailoverChatModel, which handles DB API keys,
+        // backup API key rotation, and automatic model failover across all callers.
         return chatModel;
     }
 
@@ -183,7 +168,7 @@ public class GeminiMultimodalService {
      * Render a page of a PDF to PNG format (external callers).
      */
     public byte[] renderPdfPageToPng(byte[] pdfBytes, int pageIndex) throws IOException {
-        try (PDDocument document = PDDocument.load(pdfBytes)) {
+        try (PDDocument document = Loader.loadPDF(pdfBytes)) {
             return renderPageToPng(new PDFRenderer(document), pageIndex);
         }
     }
@@ -215,7 +200,7 @@ public class GeminiMultimodalService {
      * scanned pages (chars < 10) are rendered at 144 DPI and sent to Gemini VLM OCR.
      */
     public String parsePdfHybrid(byte[] pdfBytes, Long documentId) throws IOException {
-        try (PDDocument doc = PDDocument.load(pdfBytes)) {
+        try (PDDocument doc = Loader.loadPDF(pdfBytes)) {
             int numPages = doc.getNumberOfPages();
             log.info("[GeminiMultimodalService] Hybrid routing for {} pages (docId={})", numPages, documentId);
             PDFRenderer renderer = new PDFRenderer(doc);
@@ -224,25 +209,54 @@ public class GeminiMultimodalService {
 
             for (int i = 0; i < numPages; i++) {
                 int pageNum = i + 1;
+                PDPage page = doc.getPage(i);
+                boolean hasImages = pageHasImages(page);
+
                 stripper.setStartPage(pageNum);
                 stripper.setEndPage(pageNum);
                 String text = stripper.getText(doc).trim();
 
-                if (text.length() < 10) {
-                    log.info("[GeminiMultimodalService] Page {}/{} has low text (chars={}), routing to Gemini VLM OCR", pageNum, numPages, text.length());
+                boolean routeToGemini = text.length() < 10 || hasImages;
+                String pageMarkdown;
+
+                if (routeToGemini) {
+                    log.info("[GeminiMultimodalService] Page {}/{} has low text ({}) or contains images ({}), routing to Gemini VLM OCR",
+                            pageNum, numPages, text.length() < 10, hasImages);
                     BufferedImage bim = renderer.renderImageWithDPI(i, 144, ImageType.RGB);
                     ByteArrayOutputStream baos = new ByteArrayOutputStream();
                     ImageIO.write(bim, "jpeg", baos);
                     byte[] pageBytes = baos.toByteArray();
                     String ocrResult = parseImage(pageBytes, "image/jpeg", documentId, pageNum);
-                    pageContents.add(ocrResult != null ? ocrResult.trim() : "");
+                    pageMarkdown = (ocrResult != null ? ocrResult.trim() : "");
                 } else {
-                    log.debug("[GeminiMultimodalService] Page {}/{} is digital text (chars={})", pageNum, numPages, text.length());
-                    pageContents.add(text);
+                    log.debug("[GeminiMultimodalService] Page {}/{} is digital text without images (chars={})", pageNum, numPages, text.length());
+                    pageMarkdown = text;
+                }
+
+                if (i > 0) {
+                    pageContents.add("<!-- PAGE_BREAK: " + pageNum + " -->\n\n" + pageMarkdown);
+                } else {
+                    pageContents.add(pageMarkdown);
                 }
             }
             return String.join("\n\n", pageContents);
         }
+    }
+
+    private boolean pageHasImages(PDPage page) {
+        if (page == null) return false;
+        PDResources resources = page.getResources();
+        if (resources == null) return false;
+        try {
+            for (COSName name : resources.getXObjectNames()) {
+                if (resources.isImageXObject(name)) {
+                    return true;
+                }
+            }
+        } catch (Exception e) {
+            log.debug("[GeminiMultimodalService] Error checking page images: {}", e.getMessage());
+        }
+        return false;
     }
 
     /**
@@ -310,8 +324,7 @@ public class GeminiMultimodalService {
                     ChatResponse response = chatClient.prompt()
                             .options(GoogleGenAiChatOptions.builder()
                                     .model(geminiModel)
-                                    .temperature(0.0)
-                                    .build())
+                                    .temperature(0.0))
                             .system(SYSTEM_PROMPT_OCR)
                             .user(u -> u.text("Trích xuất nội dung tài liệu này sang Markdown:").media(media))
                             .call()
@@ -408,8 +421,7 @@ public class GeminiMultimodalService {
                     ChatResponse response = chatClient.prompt()
                             .options(GoogleGenAiChatOptions.builder()
                                     .model(geminiModel)
-                                    .temperature(0.0)
-                                    .build())
+                                    .temperature(0.0))
                             .system(SYSTEM_PROMPT_HTML)
                             .user("Convert the following HTML document to Markdown. DO NOT write any thinking process, notes, planning, or explanations. Start immediately with the Markdown content:\n\n" + html)
                             .call()
@@ -515,8 +527,7 @@ public class GeminiMultimodalService {
                     ChatResponse response = chatClient.prompt()
                             .options(GoogleGenAiChatOptions.builder()
                                     .model(geminiModel)
-                                    .temperature(0.0)
-                                    .build())
+                                    .temperature(0.0))
                             .system(SYSTEM_PROMPT_ASR)
                             .user(u -> u.text("Hãy chuyển đổi file âm thanh này sang văn bản Markdown:").media(media))
                             .call()

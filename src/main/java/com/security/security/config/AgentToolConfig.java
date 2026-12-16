@@ -5,21 +5,32 @@ import com.security.security.entity.WikiPageDraft;
 import com.security.security.repository.WikiPageDraftRepository;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.tool.annotation.Tool;
+import org.springframework.ai.tool.annotation.ToolParam;
+import com.fasterxml.jackson.annotation.JsonCreator;
+import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.VectorStore;
-import org.springframework.ai.vectorstore.filter.FilterExpressionBuilder;
+import org.springframework.ai.vectorstore.filter.Filter;
 import com.security.security.repository.WikiPageRepository;
 import com.security.security.entity.WikiPage;
+import com.security.security.entity.enumeration.SecurityClassification;
 import com.security.security.entity.enumeration.WikiPageType;
 import com.security.security.entity.enumeration.WikiPageDraftStatus;
+import com.security.security.service.PermissionUtils;
 import com.security.security.service.RAGService;
+import com.security.security.service.ScopeNormalizer;
 import com.security.security.service.WikiIssueService;
 import com.security.security.dto.WikiIssueDTO;
 import com.security.security.dtorequest.RAGQueryPayload;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
 /**
@@ -64,45 +75,20 @@ public class AgentToolConfig {
     public record KnowledgeSearchOutput(List<String> results, int count) {}
 
     @Tool(name = "searchKnowledge", description = "Search the internal knowledge base documents using semantic similarity.")
-    public KnowledgeSearchOutput searchKnowledge(KnowledgeSearchInput input) {
-        log.info("[Agent Tool] searchKnowledge: query='{}'", input.query());
-        try {
-            String filterExprStr = ragService.getFilterExpressionStr(permissions, userId);
-            SearchRequest.Builder reqBuilder = SearchRequest.builder()
-                    .query(input.query())
-                    .topK(5)
-                    .similarityThreshold(0.0);
-            if (filterExprStr != null && !filterExprStr.isBlank()) {
-                reqBuilder.filterExpression(filterExprStr);
-            }
-            var docs = vectorStore.similaritySearch(reqBuilder.build());
-            List<String> texts = docs.stream()
-                    .map(doc -> {
-                        String fileName = (String) doc.getMetadata().getOrDefault("fileName", "Document");
-                        return "[" + fileName + "]\n" + doc.getText();
-                    })
-                    .collect(Collectors.toList());
-
-            // Fallback: If vectorStore returns empty (e.g. vector index not populated), search Wiki DB by keyword
-            if (texts.isEmpty()) {
-                log.info("[Agent Tool] searchKnowledge: VectorStore empty, falling back to DB keyword search for query='{}'", input.query());
-                String q = input.query().toLowerCase();
-                texts = wikiPageRepository.findAll().stream()
-                        .filter(p -> ragService.isPageAccessible(p, permissions, userId))
-                        .filter(p -> (p.getTitle() != null && p.getTitle().toLowerCase().contains(q)) ||
-                                     (p.getContent() != null && p.getContent().toLowerCase().contains(q)) ||
-                                     (p.getSummary() != null && p.getSummary().toLowerCase().contains(q)) ||
-                                     (p.getTags() != null && p.getTags().toLowerCase().contains(q)))
-                        .limit(5)
-                        .map(p -> String.format("[Wiki: %s]\n%s", p.getTitle(), p.getContent()))
-                        .collect(Collectors.toList());
-            }
-
-            return new KnowledgeSearchOutput(texts, texts.size());
-        } catch (Exception e) {
-            log.error("[Agent Tool] searchKnowledge error", e);
-            return new KnowledgeSearchOutput(List.of(), 0);
+    public KnowledgeSearchOutput searchKnowledge(
+            @ToolParam(description = "Semantic search query for internal knowledge base documents") String query) {
+        String safeQuery = query != null ? query : "";
+        log.info("[Agent Tool] searchKnowledge: query='{}'", safeQuery);
+        List<String> texts = executeVectorSearch(safeQuery, false);
+        if (texts.isEmpty()) {
+            log.info("[Agent Tool] searchKnowledge: VectorStore returned 0 results, falling back to accessible Wiki DB search for query='{}'", safeQuery);
+            texts = searchAccessibleWikiFallback(safeQuery, true);
         }
+        return new KnowledgeSearchOutput(texts, texts.size());
+    }
+
+    public KnowledgeSearchOutput searchKnowledge(KnowledgeSearchInput input) {
+        return searchKnowledge(input != null ? input.query() : "");
     }
 
     public record SummarizeChatInput(String chatId, int messageCount) {}
@@ -209,96 +195,344 @@ public class AgentToolConfig {
     public record SearchWikiOutput(List<String> results) {}
 
     @Tool(name = "search_wiki", description = "Search the Knowledge Wiki pages by keyword or semantic similarity.")
-    public SearchWikiOutput searchWiki(SearchWikiInput input) {
-        log.info("[Agent Tool] searchWiki: query='{}'", input.query());
-        try {
-            String permExprStr = ragService.getFilterExpressionStr(permissions, userId);
-            SearchRequest.Builder reqBuilder = SearchRequest.builder()
-                    .query(input.query())
-                    .topK(5)
-                    .similarityThreshold(0.0);
-            if (permExprStr != null && !permExprStr.isBlank()) {
-                reqBuilder.filterExpression("type == 'wiki' && (" + permExprStr + ")");
-            } else {
-                reqBuilder.filterExpression("type == 'wiki'");
-            }
-            var docs = vectorStore.similaritySearch(reqBuilder.build());
-            List<String> texts = docs.stream()
-                    .map(doc -> doc.getText())
-                    .collect(Collectors.toList());
-
-            // Fallback to database keyword search if vectorStore returned 0 results
-            if (texts.isEmpty()) {
-                log.info("[Agent Tool] searchWiki: VectorStore returned 0 results, falling back to WikiPage DB search for query='{}'", input.query());
-                String q = input.query().toLowerCase();
-                texts = wikiPageRepository.findAll().stream()
-                        .filter(p -> ragService.isPageAccessible(p, permissions, userId))
-                        .filter(p -> (p.getTitle() != null && p.getTitle().toLowerCase().contains(q)) ||
-                                     (p.getContent() != null && p.getContent().toLowerCase().contains(q)) ||
-                                     (p.getSummary() != null && p.getSummary().toLowerCase().contains(q)) ||
-                                     (p.getTags() != null && p.getTags().toLowerCase().contains(q)))
-                        .limit(5)
-                        .map(p -> String.format("[Wiki: %s]\n%s", p.getTitle(), p.getContent()))
-                        .collect(Collectors.toList());
-            }
-
-            return new SearchWikiOutput(texts);
-        } catch (Exception e) {
-            log.error("[Agent Tool] searchWiki error", e);
-            return new SearchWikiOutput(List.of());
+    public SearchWikiOutput searchWiki(
+            @ToolParam(description = "Keyword or semantic query to search Wiki pages") String query) {
+        String safeQuery = query != null ? query : "";
+        log.info("[Agent Tool] searchWiki: query='{}'", safeQuery);
+        List<String> texts = executeVectorSearch(safeQuery, true);
+        if (texts.isEmpty()) {
+            log.info("[Agent Tool] searchWiki: VectorStore returned 0 results, falling back to accessible WikiPage DB search for query='{}'", safeQuery);
+            texts = searchAccessibleWikiFallback(safeQuery, false);
         }
+        return new SearchWikiOutput(texts);
     }
 
-    public record ReadWikiPageInput(Long id) {}
+    public SearchWikiOutput searchWiki(SearchWikiInput input) {
+        return searchWiki(input != null ? input.query() : "");
+    }
+
+    public record ReadWikiPageInput(Long id, String slug) {
+        @JsonCreator
+        public ReadWikiPageInput {}
+
+        public ReadWikiPageInput(Long id) {
+            this(id, null);
+        }
+
+        public ReadWikiPageInput(String slug) {
+            this(null, slug);
+        }
+    }
     public record ReadWikiPageOutput(String title, String content, String tags) {}
 
-    @Tool(name = "read_wiki_page", description = "Read the full content of a specific Wiki page by ID.")
+    @Tool(name = "read_wiki_page", description = "Read the full content of a specific Wiki page by slug or numeric ID.")
+    public ReadWikiPageOutput readWikiPage(
+            @ToolParam(description = "Wiki page slug (e.g. 'source/fitssrc078nckhmrp' or 'index') or exact page title", required = false) String slug,
+            @ToolParam(description = "Numeric Wiki page ID", required = false) Long id) {
+        log.info("[Agent Tool] readWikiPage: id={}, slug='{}'", id, slug);
+
+        if (id != null) {
+            return wikiPageRepository.findById(id)
+                    .map(page -> verifyAndReadPage(page, "id=" + id))
+                    .orElse(new ReadWikiPageOutput("Not Found", "Không tìm thấy trang wiki với ID này.", ""));
+        }
+
+        if (slug != null && !slug.isBlank()) {
+            String lookup = slug.trim();
+            List<WikiPage> candidates = wikiPageRepository.findSlugCandidates(lookup, this.workspaceId);
+            if (!candidates.isEmpty()) {
+                return resolveFirstAccessibleCandidate(candidates, "slug=" + lookup);
+            }
+
+            List<WikiPage> fallbackCandidates = findFallbackSlugOrTitleCandidates(lookup);
+            if (!fallbackCandidates.isEmpty()) {
+                return resolveFirstAccessibleCandidate(fallbackCandidates, "slug/title=" + lookup);
+            }
+
+            return new ReadWikiPageOutput("Not Found", "Không tìm thấy trang wiki với slug: " + lookup, "");
+        }
+
+        return new ReadWikiPageOutput("Invalid Input", "Cần cung cấp slug hoặc id của trang wiki.", "");
+    }
+
     public ReadWikiPageOutput readWikiPage(ReadWikiPageInput input) {
-        log.info("[Agent Tool] readWikiPage: id={}", input.id());
-        return wikiPageRepository.findById(input.id())
-                .map(page -> {
-                    // RBAC: check same permission model as RAGService pipeline
-                    if (!ragService.isPageAccessible(page, permissions, userId)) {
-                        log.warn("[Agent Tool] readWikiPage: access denied for userId={} on page id={}", userId, input.id());
-                        return new ReadWikiPageOutput("Access Denied", "Bạn không có quyền xem trang wiki này.", "");
-                    }
-                    return new ReadWikiPageOutput(page.getTitle(), page.getContent(), page.getTags());
-                })
-                .orElse(new ReadWikiPageOutput("Not Found", "Không tìm thấy trang wiki với ID này.", ""));
+        if (input == null) {
+            return new ReadWikiPageOutput("Invalid Input", "Thiếu ID hoặc slug trang wiki cần đọc.", "");
+        }
+        return readWikiPage(input.slug(), input.id());
     }
 
     public record ListWikiPagesInput(String workspaceId) {}
     public record ListWikiPagesOutput(List<String> pages) {}
 
-    @Tool(name = "list_wiki_pages", description = "List all available Wiki pages in the workspace.")
-    public ListWikiPagesOutput listWikiPages(ListWikiPagesInput input) {
-        log.info("[Agent Tool] listWikiPages: workspaceId={}", input.workspaceId());
-        String wsId = input.workspaceId() != null && !input.workspaceId().isBlank()
-                ? input.workspaceId()
-                : (this.workspaceId != null && !this.workspaceId.isBlank() ? this.workspaceId : "default-workspace");
+    @Tool(name = "list_wiki_pages", description = "List all available Wiki pages accessible to the user in the workspace.")
+    public ListWikiPagesOutput listWikiPages(
+            @ToolParam(description = "Optional workspace ID; omit or leave blank to list pages for the current workspace", required = false) String workspaceId) {
+        String wsId = (workspaceId != null && !workspaceId.isBlank())
+                ? workspaceId.trim()
+                : (this.workspaceId != null && !this.workspaceId.isBlank() ? this.workspaceId.trim() : "ALL");
+        log.info("[Agent Tool] listWikiPages: requestedWorkspaceId={}, resolvedWorkspaceId={}", workspaceId, wsId);
 
         List<WikiPage> rawPages;
-        if ("ALL".equalsIgnoreCase(wsId) || "GLOBAL".equalsIgnoreCase(wsId) || "all".equalsIgnoreCase(wsId)) {
+        if ("ALL".equals(ScopeNormalizer.normalizeWorkspace(wsId))) {
             rawPages = wikiPageRepository.findAll();
         } else {
-            rawPages = new ArrayList<>(wikiPageRepository.findByWorkspaceId(wsId));
-            // Also include global / default workspace pages
-            List<WikiPage> globalPages = wikiPageRepository.findByWorkspaceId("ALL");
-            globalPages.addAll(wikiPageRepository.findByWorkspaceId("GLOBAL"));
-            globalPages.addAll(wikiPageRepository.findByWorkspaceId("default-workspace"));
-            for (WikiPage gp : globalPages) {
-                if (rawPages.stream().noneMatch(p -> p.getId().equals(gp.getId()))) {
-                    rawPages.add(gp);
-                }
+            Map<Long, WikiPage> uniquePages = new LinkedHashMap<>();
+            addAllUniquePages(uniquePages, wikiPageRepository.findByWorkspaceId(wsId));
+            for (String globalAlias : List.of("ALL", "GLOBAL", "default-workspace", "workspace-default", "all")) {
+                addAllUniquePages(uniquePages, wikiPageRepository.findByWorkspaceId(globalAlias));
             }
+            rawPages = new ArrayList<>(uniquePages.values());
         }
 
         // RBAC: filter pages the current user is allowed to see
         List<String> pages = rawPages.stream()
                 .filter(p -> ragService.isPageAccessible(p, permissions, userId))
-                .map(p -> String.format("ID: %d | Title: %s", p.getId(), p.getTitle()))
+                .map(p -> String.format("ID: %d | Slug: %s | Title: %s",
+                        p.getId(),
+                        p.getSlug() != null ? p.getSlug() : "",
+                        p.getTitle()))
                 .collect(Collectors.toList());
         return new ListWikiPagesOutput(pages);
+    }
+
+    public ListWikiPagesOutput listWikiPages(ListWikiPagesInput input) {
+        return listWikiPages(input != null ? input.workspaceId() : null);
+    }
+
+    private ReadWikiPageOutput resolveFirstAccessibleCandidate(List<WikiPage> candidates, String targetRef) {
+        Optional<WikiPage> accessible = candidates.stream()
+                .filter(p -> ragService.isPageAccessible(p, permissions, userId))
+                .findFirst();
+        return accessible
+                .map(page -> new ReadWikiPageOutput(page.getTitle(), page.getContent(), page.getTags()))
+                .orElseGet(() -> {
+                    log.warn("[Agent Tool] readWikiPage: access denied for userId={} on {}", userId, targetRef);
+                    return new ReadWikiPageOutput("Access Denied", "Bạn không có quyền xem trang wiki này.", "");
+                });
+    }
+
+    private List<WikiPage> findFallbackSlugOrTitleCandidates(String lookup) {
+        String normalized = lookup.toLowerCase(Locale.ROOT);
+        String preferredWs = (this.workspaceId != null && !"ALL".equals(ScopeNormalizer.normalizeWorkspace(this.workspaceId)))
+                ? this.workspaceId.trim() : "";
+        return wikiPageRepository.findAll().stream()
+                .filter(p -> (p.getSlug() != null && p.getSlug().trim().equalsIgnoreCase(normalized))
+                        || (p.getTitle() != null && p.getTitle().trim().equalsIgnoreCase(normalized)))
+                .sorted(Comparator.comparingInt(p ->
+                        (!preferredWs.isEmpty() && preferredWs.equalsIgnoreCase(p.getWorkspaceId())) ? 0 : 1))
+                .collect(Collectors.toList());
+    }
+
+    private ReadWikiPageOutput verifyAndReadPage(WikiPage page, String targetRef) {
+        if (!ragService.isPageAccessible(page, permissions, userId)) {
+            log.warn("[Agent Tool] readWikiPage: access denied for userId={} on page {}", userId, targetRef);
+            return new ReadWikiPageOutput("Access Denied", "Bạn không có quyền xem trang wiki này.", "");
+        }
+        return new ReadWikiPageOutput(page.getTitle(), page.getContent(), page.getTags());
+    }
+
+    private void addAllUniquePages(Map<Long, WikiPage> target, List<WikiPage> pages) {
+        if (pages == null) {
+            return;
+        }
+        for (WikiPage page : pages) {
+            if (page != null && page.getId() != null) {
+                target.putIfAbsent(page.getId(), page);
+            }
+        }
+    }
+
+    private List<String> executeVectorSearch(String query, boolean wikiOnly) {
+        if (query == null || query.isBlank()) {
+            return List.of();
+        }
+        try {
+            SearchRequest.Builder reqBuilder = SearchRequest.builder()
+                    .query(query)
+                    .topK(10)
+                    .similarityThreshold(0.0);
+            applyPermissionFilter(reqBuilder, wikiOnly);
+            List<Document> docs = vectorStore.similaritySearch(reqBuilder.build());
+            if (docs == null || docs.isEmpty()) {
+                return List.of();
+            }
+            return docs.stream()
+                    .filter(this::isVectorDocumentAccessible)
+                    .limit(5)
+                    .map(doc -> formatVectorDocument(doc, wikiOnly))
+                    .collect(Collectors.toList());
+        } catch (Exception e) {
+            log.warn("[Agent Tool] Vector search failed (wikiOnly={}): {}", wikiOnly, e.getMessage(), e);
+            return List.of();
+        }
+    }
+
+    private boolean isVectorDocumentAccessible(Document doc) {
+        if (doc == null) {
+            return false;
+        }
+        Map<String, Object> metadata = doc.getMetadata() != null ? doc.getMetadata() : Map.of();
+        String docWsId = metadata.get("workspaceId") != null ? String.valueOf(metadata.get("workspaceId")) : "ALL";
+        String docDeptId = metadata.get("departmentId") != null ? String.valueOf(metadata.get("departmentId")) : "ALL";
+        String docAllowedRoles = metadata.get("allowedRoles") != null ? String.valueOf(metadata.get("allowedRoles")) : "ALL";
+        SecurityClassification classification = parseClassificationFailClosed(metadata);
+
+        if (!PermissionUtils.isResourceAccessible(docWsId, docDeptId, docAllowedRoles, classification, permissions)) {
+            log.warn("[Agent Tool] Blocked unauthorized vector chunk for userId={} (dept={}, allowedRoles={}, ws={})",
+                    userId, docDeptId, docAllowedRoles, docWsId);
+            return false;
+        }
+
+        // Layer-2 live DB check for wiki chunks so post-index role/classification upgrades take effect immediately
+        Object rawWikiId = metadata.get("wikiPageId");
+        if (rawWikiId != null) {
+            try {
+                Long wikiId = Long.parseLong(String.valueOf(rawWikiId).trim());
+                Optional<WikiPage> livePage = wikiPageRepository.findById(wikiId);
+                if (livePage.isPresent() && !ragService.isPageAccessible(livePage.get(), permissions, userId)) {
+                    log.warn("[Agent Tool] Blocked stale vector chunk for upgraded WikiPage id={} (userId={})", wikiId, userId);
+                    return false;
+                }
+            } catch (NumberFormatException ignored) {
+                // Non-numeric wikiPageId metadata; metadata RBAC check above already ran
+            }
+        }
+        return true;
+    }
+
+    private SecurityClassification parseClassificationFailClosed(Map<String, Object> metadata) {
+        Object raw = metadata.get("securityClassification");
+        if (raw == null) {
+            raw = metadata.get("classification");
+        }
+        if (raw instanceof SecurityClassification sc) {
+            return sc;
+        }
+        if (raw != null) {
+            String value = String.valueOf(raw).trim();
+            if (!value.isBlank()) {
+                try {
+                    return SecurityClassification.valueOf(value.toUpperCase(Locale.ROOT));
+                } catch (IllegalArgumentException ignored) {
+                    // Fall through to fail-closed INTERNAL
+                }
+            }
+        }
+        return SecurityClassification.INTERNAL;
+    }
+
+    private void applyPermissionFilter(SearchRequest.Builder reqBuilder, boolean wikiOnly) {
+        Filter.Expression permExprAST = ragService.getFilterExpressionAST(permissions, userId);
+        if (permExprAST != null) {
+            if (wikiOnly) {
+                Filter.Expression wikiEq = new Filter.Expression(
+                        Filter.ExpressionType.EQ,
+                        new Filter.Key("type"),
+                        new Filter.Value("wiki")
+                );
+                reqBuilder.filterExpression(new Filter.Expression(
+                        Filter.ExpressionType.AND,
+                        wikiEq,
+                        new Filter.Group(permExprAST)
+                ));
+            } else {
+                reqBuilder.filterExpression(permExprAST);
+            }
+            return;
+        }
+
+        // Fallback if a test stub provides getFilterExpressionStr without getFilterExpressionAST
+        String permExprStr = ragService.getFilterExpressionStr(permissions, userId);
+        if (wikiOnly) {
+            if (permExprStr != null && !permExprStr.isBlank()) {
+                reqBuilder.filterExpression("type == 'wiki' && (" + permExprStr + ")");
+            } else {
+                reqBuilder.filterExpression(new Filter.Expression(
+                        Filter.ExpressionType.EQ,
+                        new Filter.Key("type"),
+                        new Filter.Value("wiki")
+                ));
+            }
+        } else if (permExprStr != null && !permExprStr.isBlank()) {
+            reqBuilder.filterExpression(permExprStr);
+        }
+    }
+
+    private String formatVectorDocument(Document doc, boolean isWiki) {
+        Map<String, Object> metadata = doc.getMetadata() != null ? doc.getMetadata() : Map.of();
+        String fileName = String.valueOf(metadata.getOrDefault("fileName", "Document"));
+        String slug = metadata.get("slug") != null ? String.valueOf(metadata.get("slug")) : "";
+        String wikiPageId = metadata.get("wikiPageId") != null ? String.valueOf(metadata.get("wikiPageId")) : "";
+
+        if (isWiki || !slug.isBlank() || !wikiPageId.isBlank()) {
+            return String.format("[ID: %s | Slug: %s | Title: %s]\n%s",
+                    wikiPageId.isBlank() ? "?" : wikiPageId,
+                    slug,
+                    fileName,
+                    doc.getText());
+        }
+        return "[" + fileName + "]\n" + doc.getText();
+    }
+
+    private List<String> searchAccessibleWikiFallback(String query, boolean includeFullContent) {
+        if (query == null || query.isBlank()) {
+            return List.of();
+        }
+        String normalizedQuery = query.trim().toLowerCase(Locale.ROOT);
+        List<String> tokens = Arrays.stream(normalizedQuery.split("[\\s,.;:!?()\\[\\]/\\-]+"))
+                .filter(t -> t.length() >= 2)
+                .distinct()
+                .collect(Collectors.toList());
+        int requiredTokenMatches = tokens.size() <= 2
+                ? Math.max(1, tokens.size())
+                : Math.max(2, (int) Math.ceil(tokens.size() * 0.5));
+
+        record ScoredPage(WikiPage page, int score) {}
+
+        return wikiPageRepository.findAll().stream()
+                .filter(p -> ragService.isPageAccessible(p, permissions, userId))
+                .map(p -> {
+                    String searchable = (
+                            (p.getTitle() != null ? p.getTitle() : "") + " " +
+                            (p.getSummary() != null ? p.getSummary() : "") + " " +
+                            (p.getTags() != null ? p.getTags() : "") + " " +
+                            (p.getContent() != null ? p.getContent() : "")
+                    ).toLowerCase(Locale.ROOT);
+                    int score = 0;
+                    if (searchable.contains(normalizedQuery)) {
+                        score = tokens.size() + 10;
+                    } else if (!tokens.isEmpty()) {
+                        int matched = (int) tokens.stream().filter(searchable::contains).count();
+                        if (matched >= requiredTokenMatches) {
+                            score = matched;
+                        }
+                    }
+                    return new ScoredPage(p, score);
+                })
+                .filter(sp -> sp.score() > 0)
+                .sorted(Comparator.comparingInt(ScoredPage::score).reversed())
+                .limit(5)
+                .map(sp -> {
+                    WikiPage p = sp.page();
+                    String body = includeFullContent
+                            ? (p.getContent() != null ? p.getContent() : "")
+                            : formatWikiSnippet(p);
+                    return String.format("[ID: %d | Slug: %s | Title: %s]\n%s",
+                            p.getId(),
+                            p.getSlug() != null ? p.getSlug() : "",
+                            p.getTitle(),
+                            body);
+                })
+                .collect(Collectors.toList());
+    }
+
+    private String formatWikiSnippet(WikiPage page) {
+        if (page.getSummary() != null && !page.getSummary().isBlank()) {
+            return page.getSummary();
+        }
+        String content = page.getContent() != null ? page.getContent() : "";
+        return content.length() > 500 ? content.substring(0, 500) + "..." : content;
     }
 
     public record CreateWikiPageInput(String title, String content, String tags, String workspaceId, String note) {}
@@ -463,9 +697,17 @@ public class AgentToolConfig {
 
     @Tool(name = "get_wiki_issues", description = "Get list of quality issues for a specific wiki page by its slug.")
     public GetWikiIssuesOutput getWikiIssues(GetWikiIssuesInput input) {
-        log.info("[Agent Tool] getWikiIssues: slug='{}'", input.slug());
+        String slug = input != null ? input.slug() : null;
+        log.info("[Agent Tool] getWikiIssues: slug='{}'", slug);
+        if (slug == null || slug.isBlank()) {
+            return new GetWikiIssuesOutput(List.of());
+        }
+        if (!hasAccessibleWikiSlug(slug)) {
+            log.warn("[Agent Tool] getWikiIssues: access denied for userId={} on slug='{}'", userId, slug);
+            return new GetWikiIssuesOutput(List.of());
+        }
         try {
-            List<WikiIssueDTO> issues = wikiIssueService.getIssuesByPage(input.slug(), workspaceId);
+            List<WikiIssueDTO> issues = wikiIssueService.getIssuesByPage(slug.trim(), workspaceId);
             return new GetWikiIssuesOutput(issues);
         } catch (Exception e) {
             log.error("[Agent Tool] getWikiIssues error", e);
@@ -478,8 +720,20 @@ public class AgentToolConfig {
 
     @Tool(name = "update_wiki_issue", description = "Update the status of a specific wiki quality issue. Allowed status: OPEN, FIXED, IGNORED.")
     public UpdateWikiIssueOutput updateWikiIssue(UpdateWikiIssueInput input) {
+        if (input == null || input.id() == null) {
+            return new UpdateWikiIssueOutput(false, "Thiếu ID issue cần cập nhật.");
+        }
         log.info("[Agent Tool] updateWikiIssue: id={}, status='{}'", input.id(), input.status());
         try {
+            Optional<WikiIssueDTO> issueOpt = wikiIssueService.getIssueById(input.id());
+            if (issueOpt.isPresent()) {
+                String issueSlug = issueOpt.get().getWikiPageSlug();
+                if (issueSlug != null && !issueSlug.isBlank() && !hasAccessibleWikiSlug(issueSlug)) {
+                    log.warn("[Agent Tool] updateWikiIssue: access denied for userId={} on issueId={} (slug='{}')",
+                            userId, input.id(), issueSlug);
+                    return new UpdateWikiIssueOutput(false, "Bạn không có quyền cập nhật issue của trang wiki này.");
+                }
+            }
             com.security.security.dtorequest.UpdateWikiIssueRequest req = new com.security.security.dtorequest.UpdateWikiIssueRequest();
             req.setStatus(input.status());
             req.setResolvedNote(input.note());
@@ -489,5 +743,17 @@ public class AgentToolConfig {
             log.error("[Agent Tool] updateWikiIssue error", e);
             return new UpdateWikiIssueOutput(false, "Lỗi khi cập nhật issue: " + e.getMessage());
         }
+    }
+
+    private boolean hasAccessibleWikiSlug(String slug) {
+        String lookup = slug.trim();
+        List<WikiPage> candidates = wikiPageRepository.findSlugCandidates(lookup, this.workspaceId);
+        if (candidates.isEmpty()) {
+            candidates = findFallbackSlugOrTitleCandidates(lookup);
+        }
+        if (candidates.isEmpty()) {
+            return false;
+        }
+        return candidates.stream().anyMatch(p -> ragService.isPageAccessible(p, permissions, userId));
     }
 }

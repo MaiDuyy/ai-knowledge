@@ -19,6 +19,7 @@ public class SearchIndexInitializer {
         // Run unaccent setup immediately if possible, or fallback safely
         try {
             initUnaccentFunction();
+            initPgTrgmExtension();
         } catch (Exception e) {
             log.warn("[SearchIndexInitializer] Pre-init of unaccent function deferred to background: {}", e.getMessage());
         }
@@ -30,6 +31,7 @@ public class SearchIndexInitializer {
                 log.info("[SearchIndexInitializer] Creating/verifying indexes in background...");
 
                 initUnaccentFunction();
+            initPgTrgmExtension();
 
                 jdbcTemplate.execute("""
                     CREATE INDEX IF NOT EXISTS idx_embeddings_chunk_text_fts
@@ -63,6 +65,15 @@ public class SearchIndexInitializer {
                 log.warn("[SearchIndexInitializer] Could not create indexes in background (table may not exist yet): {}", e.getMessage());
             }
         });
+    }
+
+    private void initPgTrgmExtension() {
+        try {
+            jdbcTemplate.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm");
+            log.info("[SearchIndexInitializer] Initialized PostgreSQL pg_trgm extension");
+        } catch (Exception e) {
+            log.warn("[SearchIndexInitializer] pg_trgm extension unavailable: {}", e.getMessage());
+        }
     }
 
     private void initUnaccentFunction() {

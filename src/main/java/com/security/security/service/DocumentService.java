@@ -13,6 +13,7 @@ import com.security.security.repository.SourceCompilationPlanRepository;
 import com.security.security.repository.SourceChunkExtractRepository;
 import com.security.security.repository.OcrResultRepository;
 import com.security.security.repository.WikiPageRepository;
+import com.security.security.repository.WikiPageRevisionRepository;
 import com.security.security.repository.WikiPageDraftRepository;
 import com.security.security.repository.WikiLinkRepository;
 import com.security.security.entity.SourceImage;
@@ -70,6 +71,7 @@ public class DocumentService {
     private final OcrResultRepository ocrResultRepository;
     private final WikiPageRepository wikiPageRepository;
     private final WikiPageDraftRepository wikiPageDraftRepository;
+    private final WikiPageRevisionRepository wikiPageRevisionRepository;
     private final WikiLinkRepository wikiLinkRepository;
     /** Optional: absent when Redis auto-config is excluded (e.g. mongodb-benchmark). */
     private final Optional<StringRedisTemplate> redisTemplate;
@@ -623,6 +625,11 @@ public class DocumentService {
                 wikiPageDraftRepository.deleteByWikiPageId(page.getId());
             } catch (Exception e) {
                 log.warn("Could not delete drafts for wiki page {}: {}", page.getId(), e.getMessage());
+            }
+            try {
+                wikiPageRevisionRepository.deleteByWikiPageId(page.getId());
+            } catch (Exception e) {
+                log.warn("Could not delete revisions for wiki page {}: {}", page.getId(), e.getMessage());
             }
             try {
                 wikiLinkRepository.deleteByFromPageId(page.getId());

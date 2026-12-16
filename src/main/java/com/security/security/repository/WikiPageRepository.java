@@ -73,6 +73,18 @@ public interface WikiPageRepository extends JpaRepository<WikiPage, Long> {
         return results.isEmpty() ? Optional.empty() : Optional.of(results.get(0));
     }
 
+    /**
+     * Find all wiki pages matching a slug ordered with the preferred workspace first.
+     * AI agent tools filter candidates via {@code isPageAccessible} so department-scoped
+     * pages sharing a slug namespace are not hidden by a global workspace filter.
+     */
+    default List<WikiPage> findSlugCandidates(String slug, String preferredWorkspaceId) {
+        String target = (preferredWorkspaceId != null && !preferredWorkspaceId.isBlank()
+                         && !"ALL".equals(com.security.security.service.ScopeNormalizer.normalizeWorkspace(preferredWorkspaceId)))
+                ? preferredWorkspaceId.trim() : "";
+        return findBySlugGlobalInternal(slug, target, Pageable.unpaged());
+    }
+
     @Query("SELECT w FROM WikiPage w WHERE ("
          + "(:workspaceId = 'ALL' AND (w.workspaceId = 'ALL' OR w.workspaceId = 'GLOBAL' OR w.workspaceId = '' OR w.workspaceId IS NULL OR w.workspaceId = 'default-workspace' OR w.workspaceId = 'workspace-default') AND (w.departmentId = 'ALL' OR w.departmentId = 'GLOBAL' OR w.departmentId IS NULL OR w.departmentId = ''))"
          + "OR (:workspaceId != 'ALL' AND ("
@@ -234,5 +246,22 @@ public interface WikiPageRepository extends JpaRepository<WikiPage, Long> {
         @Param("pageType") com.security.security.entity.enumeration.WikiPageType pageType,
         Pageable pageable
     );
-}
 
+    /**
+     * Native PostgreSQL pg_trgm similarity search for candidate wiki pages.
+     * Used in MRP Reduce/Plan phases for scoped entity resolution.
+     */
+    @Query(value = """
+        SELECT * FROM wiki_pages w
+        WHERE (w.workspace_id = :workspaceId OR w.workspace_id = 'ALL' OR w.workspace_id = 'GLOBAL' OR w.workspace_id IS NULL)
+          AND similarity(LOWER(w.title), LOWER(:candidateName)) >= :minSimilarity
+        ORDER BY similarity(LOWER(w.title), LOWER(:candidateName)) DESC
+        LIMIT :limit
+        """, nativeQuery = true)
+    List<WikiPage> findSimilarPagesByTitle(
+        @Param("workspaceId") String workspaceId,
+        @Param("candidateName") String candidateName,
+        @Param("minSimilarity") double minSimilarity,
+        @Param("limit") int limit
+    );
+}

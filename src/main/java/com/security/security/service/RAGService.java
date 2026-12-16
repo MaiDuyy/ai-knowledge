@@ -1,5 +1,6 @@
 package com.security.security.service;
 
+import com.security.security.ai.config.GeminiOptionsHelper;
 import com.security.security.dto.RAGResponseDTO;
 import com.security.security.util.ModelContextHandleCodec;
 import com.security.security.dtorequest.RAGQueryPayload;
@@ -22,6 +23,7 @@ import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.SignalType;
 
 import java.util.Collections;
 import java.util.List;
@@ -89,6 +91,12 @@ public class RAGService {
     @Value("${rag.similarity-threshold:0.2}")
     private double similarityThreshold;
 
+    @Value("${rag.llm.temperature:0.2}")
+    private double ragTemperature = 0.2;
+
+    @Value("${llm.gemini.max-output-tokens:8192}")
+    private int maxOutputTokens = GeminiOptionsHelper.DEFAULT_MAX_OUTPUT_TOKENS;
+
     /**
      * Perform a RAG query based on knowledge-service request
      */
@@ -141,8 +149,8 @@ public class RAGService {
                 .options(GoogleGenAiChatOptions.builder()
                         .responseMimeType("application/json")
                         .responseSchema(RAG_RESPONSE_SCHEMA)
-                        .temperature(0.0)
-                        .build())
+                        .maxOutputTokens(maxOutputTokens > 0 ? maxOutputTokens : GeminiOptionsHelper.DEFAULT_MAX_OUTPUT_TOKENS)
+                        .temperature(ragTemperature >= 0.0 ? ragTemperature : 0.2))
                 .call()
                 .chatResponse();
 
@@ -255,37 +263,51 @@ public class RAGService {
 
             StringBuilder fullResponse = new StringBuilder();
 
-            MessageChatMemoryAdvisor advisor = MessageChatMemoryAdvisor.builder(chatMemory)
-                    .conversationId(conversationId.toString())
-                    .build();
+            MessageChatMemoryAdvisor advisor = MessageChatMemoryAdvisor.builder(chatMemory).build();
 
             java.util.concurrent.atomic.AtomicBoolean jsonStarted = new java.util.concurrent.atomic.AtomicBoolean(false);
+            StringBuilder preJsonBuffer = new StringBuilder();
 
-            Flux<String> answerStream = Flux.from(
+            Flux<String> rawTokenStream = GeminiOptionsHelper.extractTextAndValidateFinishReason(
                     chatClient.prompt()
                             .system(systemPrompt)
                             .user(userPrompt)
-                            .advisors(advisor)
+                            .advisors(a -> a.advisors(advisor).param(ChatMemory.CONVERSATION_ID, conversationId.toString()))
                             .options(GoogleGenAiChatOptions.builder()
                                     .responseMimeType("application/json")
                                     .responseSchema(RAG_RESPONSE_SCHEMA)
-                                    .temperature(0.0)
-                                    .build())
+                                    .maxOutputTokens(maxOutputTokens > 0 ? maxOutputTokens : GeminiOptionsHelper.DEFAULT_MAX_OUTPUT_TOKENS)
+                                    .temperature(ragTemperature >= 0.0 ? ragTemperature : 0.2))
                             .stream()
-                            .content())
+                            .chatResponse(),
+                    "RAGService");
+
+            Flux<String> answerStream = rawTokenStream
                     .map(token -> {
-                        if (jsonStarted.get())
+                        if (jsonStarted.get()) {
                             return holdbackDecoder.decodeToken(token);
+                        }
                         int braceIdx = token.indexOf("{");
                         if (braceIdx != -1) {
                             jsonStarted.set(true);
+                            preJsonBuffer.setLength(0);
                             return holdbackDecoder.decodeToken(token.substring(braceIdx));
                         }
+                        preJsonBuffer.append(token);
                         return "";
                     })
                     .concatWith(Flux.defer(() -> {
-                        String flushed = holdbackDecoder.flush();
-                        return flushed.isEmpty() ? Flux.empty() : Flux.just(flushed);
+                        if (jsonStarted.get()) {
+                            String flushed = holdbackDecoder.flush();
+                            return flushed.isEmpty() ? Flux.empty() : Flux.just(flushed);
+                        }
+                        // Fallback: if model returned plain text without opening '{', wrap it into valid JSON
+                        // instead of returning an empty response.
+                        String plainText = session.unmaskText(preJsonBuffer.toString().trim());
+                        if (plainText.isBlank()) {
+                            return Flux.empty();
+                        }
+                        return Flux.just(wrapPlainTextFallbackJson(plainText, conf.level(), conf.score()));
                     }))
                     .filter(token -> !token.isEmpty());
 
@@ -301,24 +323,25 @@ public class RAGService {
                         }
                     })
                     .doOnError(e -> log.error("RAG stream error: {}", e.getMessage()))
-                    .onErrorResume(e -> persistConversation ? Flux.empty() : Flux.error(e))
                     .doFinally(signal -> {
                         long duration = System.currentTimeMillis() - startTime;
 
-                        if (persistConversation && fullResponse.length() > 0) {
+                        // Only persist complete responses so truncated/failed JSON never pollutes DB history
+                        if (persistConversation && signal == SignalType.ON_COMPLETE && fullResponse.length() > 0) {
                             conversationService.saveMessage(
                                     conversationId,
                                     "assistant",
                                     fullResponse.toString(),
                                     null,
                                     (int) duration);
-                        }
 
-                        if (persistConversation) {
                             List<com.security.security.entity.Message> msgs = conversationService.getMessages(conversationId);
                             if (msgs.size() <= 2) {
                                 conversationService.updateConversationTitle(conversationId, question);
                             }
+                        } else if (persistConversation && signal != SignalType.ON_COMPLETE) {
+                            log.warn("RAG skipping assistant message persistence due to signal={} (partial chars={})",
+                                    signal, fullResponse.length());
                         }
 
                         log.info("RAG finished (signal={}). chars={}, duration={}ms", signal,
@@ -429,18 +452,38 @@ public class RAGService {
         return Collections.emptyList();
     }
 
+    private String wrapPlainTextFallbackJson(String plainText, String confidenceLevel, double confidenceScore) {
+        try {
+            Map<String, Object> fallback = new LinkedHashMap<>();
+            fallback.put("summary", plainText);
+            fallback.put("details", Collections.emptyList());
+            fallback.put("sources", Collections.emptyList());
+            fallback.put("confidence", confidenceLevel);
+            fallback.put("confidenceScore", confidenceScore);
+            fallback.put("suggestedFollowUps", Collections.emptyList());
+            return objectMapper != null
+                    ? objectMapper.writeValueAsString(fallback)
+                    : "{\"summary\":" + new ObjectMapper().writeValueAsString(plainText)
+                      + ",\"details\":[],\"sources\":[],\"confidence\":\"" + confidenceLevel
+                      + "\",\"confidenceScore\":" + confidenceScore + ",\"suggestedFollowUps\":[]}";
+        } catch (Exception e) {
+            return plainText;
+        }
+    }
+
     /**
      * Build system prompt, injecting retrieval confidence so the LLM echoes it in the JSON output.
      * The LLM does not compute confidence — it just copies the pre-computed values into the schema.
      */
     private String buildSystemPrompt(String confidenceLevel, double confidenceScore) {
         return """
-                Bạn là AI trợ lý trả lời dựa trên tài liệu nội bộ.
+                Bạn là AI trợ lý trả lời đầy đủ, chính xác dựa trên tài liệu nội bộ.
 
                 ## NGUYÊN TẮC TỐI THƯỢNG:
-                - CHỈ TRẢ VỀ JSON. Bắt đầu bằng '{' và kết thúc bằng '}'.
-                - TUYỆT ĐỐI KHÔNG giải thích, KHÔNG reasoning, KHÔNG nói gì ngoài JSON.
-                - Chỉ trả lời dựa trên thông tin ngữ cảnh được cung cấp. Không tự suy diễn.
+                - Toàn bộ phản hồi phải là MỘT đối tượng JSON hợp lệ duy nhất bắt đầu bằng '{' và kết thúc bằng '}'. Không viết lời dẫn hay markdown bao bọc bên ngoài JSON.
+                - Chỉ trả lời dựa trên thông tin ngữ cảnh được cung cấp. Không tự suy diễn ngoài tài liệu.
+                - Bên trong JSON, hãy giải thích rõ ràng, mạch lạc và trình bày ĐẦY ĐỦ các bước thực hiện, điều kiện áp dụng, quy định, giới hạn, ngoại lệ, số liệu và ví dụ cụ thể có trong tài liệu vào mảng "details" — không tóm lược sơ sài bỏ sót chi tiết quan trọng.
+                - Có thể sử dụng định dạng Markdown trong từng phần tử của "details" (**in đậm**, danh sách con, `code`) miễn là escape hợp lệ trong chuỗi JSON.
 
                 ## ĐỘ TIN CẬY TRUY XUẤT:
                 Hệ thống đã tính sẵn: confidence="%s", confidenceScore=%.3f.
@@ -457,8 +500,11 @@ public class RAGService {
 
                 ## ĐỊNH DẠNG JSON BẮT BUỘC:
                 {
-                  "summary": "Tóm tắt câu trả lời (tiếng Việt)",
-                  "details": ["Chi tiết 1", "Chi tiết 2"],
+                  "summary": "Tóm tắt trực tiếp câu trả lời (1-3 câu bằng tiếng Việt), nêu rõ kết luận chính",
+                  "details": [
+                    "**Mục / Bước 1**: Giải thích chi tiết điều kiện, quy trình hoặc thông số từ tài liệu",
+                    "**Mục / Bước 2**: Trình bày đầy đủ lưu ý, ngoại lệ hoặc ví dụ cụ thể có trong tài liệu"
+                  ],
                   "sources": ["chunk://1"],
                   "confidence": "%s",
                   "confidenceScore": %.3f,
@@ -700,7 +746,7 @@ public class RAGService {
         try {
             String response = chatClient.prompt()
                     .user(prompt)
-                    .options(GoogleGenAiChatOptions.builder().temperature(0.0).build())
+                    .options(GoogleGenAiChatOptions.builder().temperature(0.0))
                     .call()
                     .content();
 
@@ -818,7 +864,13 @@ public class RAGService {
             }
             return String.valueOf(v);
         } else if (operand instanceof org.springframework.ai.vectorstore.filter.Filter.Group group) {
-            return "(" + formatOperand(group.content()) + ")";
+            org.springframework.ai.vectorstore.filter.Filter.Operand inner = group.content();
+            if (inner instanceof org.springframework.ai.vectorstore.filter.Filter.Expression innerExpr
+                    && (innerExpr.type() == org.springframework.ai.vectorstore.filter.Filter.ExpressionType.AND
+                        || innerExpr.type() == org.springframework.ai.vectorstore.filter.Filter.ExpressionType.OR)) {
+                return formatExpression(innerExpr);
+            }
+            return "(" + formatOperand(inner) + ")";
         }
         return "";
     }
@@ -883,6 +935,13 @@ public class RAGService {
             isAdmin = true;
         }
 
+        // Always group OR clauses so PgVectorFilterExpressionConverter emits explicit parentheses
+        // (PostgreSQL jsonpath gives && higher precedence than ||).
+        org.springframework.ai.vectorstore.filter.FilterExpressionBuilder.Op wsGlobal =
+                b.group(b.or(b.eq("workspaceId", "ALL"), b.eq("workspaceId", "GLOBAL")));
+        org.springframework.ai.vectorstore.filter.FilterExpressionBuilder.Op deptGlobal =
+                b.group(b.or(b.eq("departmentId", "ALL"), b.eq("departmentId", "GLOBAL")));
+
         if (isAdmin) {
             // Admin can selection-filter the search scope via x-rag-scope header (in context.getRagScope())
             String ragScope = context.getRagScope();
@@ -892,10 +951,7 @@ public class RAGService {
                     String type = node.path("type").asText("");
                     String id = node.path("id").asText("");
                     if ("department".equalsIgnoreCase(type)) {
-                        return b.and(
-                            b.or(b.eq("workspaceId", "ALL"), b.eq("workspaceId", "GLOBAL")),
-                            b.eq("departmentId", id)
-                        ).build();
+                        return b.and(wsGlobal, b.eq("departmentId", id)).build();
                     } else if ("workspace".equalsIgnoreCase(type)) {
                         return b.eq("workspaceId", id).build();
                     }
@@ -904,19 +960,13 @@ public class RAGService {
                 }
             }
             if ("ALL".equals(resolvedWorkspaceId) || "GLOBAL".equals(resolvedWorkspaceId)) {
-                return b.and(
-                    b.or(b.eq("workspaceId", "ALL"), b.eq("workspaceId", "GLOBAL")),
-                    b.or(b.eq("departmentId", "ALL"), b.eq("departmentId", "GLOBAL"))
-                ).build();
+                return b.and(wsGlobal, deptGlobal).build();
             }
             // Default Admin scope: all documents in the current workspace or the workspace's department
             if (!"ALL".equals(workspaceDeptId) && !"GLOBAL".equals(workspaceDeptId)) {
                 return b.or(
                     b.eq("workspaceId", resolvedWorkspaceId),
-                    b.and(
-                        b.or(b.eq("workspaceId", "ALL"), b.eq("workspaceId", "GLOBAL")),
-                        b.eq("departmentId", workspaceDeptId)
-                    )
+                    b.group(b.and(wsGlobal, b.eq("departmentId", workspaceDeptId)))
                 ).build();
             }
             return b.eq("workspaceId", resolvedWorkspaceId).build();
@@ -932,34 +982,31 @@ public class RAGService {
         }
 
         if (isGuest) {
-            // Guest can only access PUBLIC documents in current workspace or its department
-            org.springframework.ai.vectorstore.filter.FilterExpressionBuilder.Op publicClause = b.or(
-                b.eq("classification", "PUBLIC"),
-                b.eq("securityClassification", "PUBLIC")
-            );
+            // Guest can only access PUBLIC non-HEAD documents in current workspace or its department
+            org.springframework.ai.vectorstore.filter.FilterExpressionBuilder.Op publicNonHeadClause = b.group(b.and(
+                b.group(b.or(
+                    b.eq("classification", "PUBLIC"),
+                    b.eq("securityClassification", "PUBLIC")
+                )),
+                b.ne("allowedRoles", "HEAD")
+            ));
 
             if ("ALL".equals(resolvedWorkspaceId) || "GLOBAL".equals(resolvedWorkspaceId)) {
                 return b.and(
-                    b.and(
-                        b.or(b.eq("workspaceId", "ALL"), b.eq("workspaceId", "GLOBAL")),
-                        b.or(b.eq("departmentId", "ALL"), b.eq("departmentId", "GLOBAL"))
-                    ),
-                    publicClause
+                    b.group(b.and(wsGlobal, deptGlobal)),
+                    publicNonHeadClause
                 ).build();
             }
             if (!"ALL".equals(workspaceDeptId) && !"GLOBAL".equals(workspaceDeptId)) {
                 return b.and(
-                    b.or(
+                    b.group(b.or(
                         b.eq("workspaceId", resolvedWorkspaceId),
-                        b.and(
-                            b.or(b.eq("workspaceId", "ALL"), b.eq("workspaceId", "GLOBAL")),
-                            b.eq("departmentId", workspaceDeptId)
-                        )
-                    ),
-                    publicClause
+                        b.group(b.and(wsGlobal, b.eq("departmentId", workspaceDeptId)))
+                    )),
+                    publicNonHeadClause
                 ).build();
             }
-            return b.and(b.eq("workspaceId", resolvedWorkspaceId), publicClause).build();
+            return b.and(b.eq("workspaceId", resolvedWorkspaceId), publicNonHeadClause).build();
         }
 
         // 5. Normal Employee / Manager / HEAD
@@ -982,52 +1029,46 @@ public class RAGService {
 
         if ("ALL".equals(resolvedWorkspaceId) || "GLOBAL".equals(resolvedWorkspaceId)) {
             // Global workspace query: retrieve company-wide documents
-            org.springframework.ai.vectorstore.filter.FilterExpressionBuilder.Op globalDocs = b.and(
-                b.or(b.eq("workspaceId", "ALL"), b.eq("workspaceId", "GLOBAL")),
-                b.or(b.eq("departmentId", "ALL"), b.eq("departmentId", "GLOBAL"))
-            );
+            org.springframework.ai.vectorstore.filter.FilterExpressionBuilder.Op globalDocs = b.and(wsGlobal, deptGlobal);
             if (!hasHeadRole) {
                 globalDocs = b.and(globalDocs, b.ne("allowedRoles", "HEAD"));
             }
-            exprList.add(globalDocs);
+            exprList.add(b.group(globalDocs));
 
             // Also include department shared docs (workspace = ALL) for all departments the user belongs to
             for (String deptId : userDeptIds) {
                 boolean isHeadInDept = userHeadDeptIds.contains(deptId);
                 org.springframework.ai.vectorstore.filter.FilterExpressionBuilder.Op sharedClause = b.and(
-                    b.or(b.eq("workspaceId", "ALL"), b.eq("workspaceId", "GLOBAL")),
+                    wsGlobal,
                     b.eq("departmentId", deptId)
                 );
                 if (!isHeadInDept) {
                     sharedClause = b.and(sharedClause, b.ne("allowedRoles", "HEAD"));
                 }
-                exprList.add(sharedClause);
+                exprList.add(b.group(sharedClause));
             }
         } else {
             // 1. Company-wide (ALL/ALL) documents
-            org.springframework.ai.vectorstore.filter.FilterExpressionBuilder.Op companyDocs = b.and(
-                b.or(b.eq("workspaceId", "ALL"), b.eq("workspaceId", "GLOBAL")),
-                b.or(b.eq("departmentId", "ALL"), b.eq("departmentId", "GLOBAL"))
-            );
+            org.springframework.ai.vectorstore.filter.FilterExpressionBuilder.Op companyDocs = b.and(wsGlobal, deptGlobal);
             if (!hasHeadRole) {
                 companyDocs = b.and(companyDocs, b.ne("allowedRoles", "HEAD"));
             }
-            exprList.add(companyDocs);
+            exprList.add(b.group(companyDocs));
 
             // 2. Current workspace documents with no department restriction
             org.springframework.ai.vectorstore.filter.FilterExpressionBuilder.Op wsDocs = b.and(
                 b.eq("workspaceId", resolvedWorkspaceId),
-                b.or(b.eq("departmentId", "ALL"), b.eq("departmentId", "GLOBAL"))
+                deptGlobal
             );
             if (!hasHeadRole) {
                 wsDocs = b.and(wsDocs, b.ne("allowedRoles", "HEAD"));
             }
-            exprList.add(wsDocs);
+            exprList.add(b.group(wsDocs));
 
             // 3. Department-restricted documents for all departments the user belongs to
             for (String deptId : userDeptIds) {
                 boolean isHeadInDept = userHeadDeptIds.contains(deptId);
-                
+
                 // Department documents in the current workspace
                 org.springframework.ai.vectorstore.filter.FilterExpressionBuilder.Op deptClause = b.and(
                     b.eq("workspaceId", resolvedWorkspaceId),
@@ -1036,17 +1077,17 @@ public class RAGService {
                 if (!isHeadInDept) {
                     deptClause = b.and(deptClause, b.ne("allowedRoles", "HEAD"));
                 }
-                exprList.add(deptClause);
+                exprList.add(b.group(deptClause));
 
                 // Department shared documents (workspaceId = ALL)
                 org.springframework.ai.vectorstore.filter.FilterExpressionBuilder.Op sharedClause = b.and(
-                    b.or(b.eq("workspaceId", "ALL"), b.eq("workspaceId", "GLOBAL")),
+                    wsGlobal,
                     b.eq("departmentId", deptId)
                 );
                 if (!isHeadInDept) {
                     sharedClause = b.and(sharedClause, b.ne("allowedRoles", "HEAD"));
                 }
-                exprList.add(sharedClause);
+                exprList.add(b.group(sharedClause));
             }
         }
 

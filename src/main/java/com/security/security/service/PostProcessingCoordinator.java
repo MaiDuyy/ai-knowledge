@@ -85,7 +85,6 @@ public class PostProcessingCoordinator {
                 debouncedWikiTrigger.enqueue(document.getId(), document.getWorkspaceId(), document.getUserId());
             } catch (Exception e) {
                 log.error("[PostProcess] WIKI trigger failed for doc={}: {}", document.getId(), e.getMessage());
-            } finally {
                 decrementAndCheckCompletion(document.getId());
             }
         });
@@ -100,7 +99,7 @@ public class PostProcessingCoordinator {
     }
 
     @Transactional
-    void decrementAndCheckCompletion(Long documentId) {
+    public void decrementAndCheckCompletion(Long documentId) {
         documentRepository.decrementPendingSubtasks(documentId);
 
         documentRepository.findById(documentId).ifPresent(doc -> {

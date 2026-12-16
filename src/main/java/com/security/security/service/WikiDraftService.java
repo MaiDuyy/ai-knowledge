@@ -6,6 +6,8 @@ import com.security.security.entity.WikiPageDraft;
 import com.security.security.event.NatsEventPublisher;
 import com.security.security.repository.WikiPageDraftRepository;
 import com.security.security.repository.WikiPageRepository;
+import com.security.security.repository.WikiPageRevisionRepository;
+import com.security.security.entity.WikiPageRevision;
 import jakarta.transaction.Transactional;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -39,6 +41,7 @@ public class WikiDraftService {
     private final ChatClient chatClient;
     private final WikiIssueService wikiIssueService;
     private final Optional<com.security.security.repository.mongo.MongoWikiPageRepository> mongoWikiPageRepository;
+    private final WikiPageRevisionRepository wikiPageRevisionRepository;
 
     @org.springframework.beans.factory.annotation.Autowired
     @org.springframework.context.annotation.Lazy
@@ -73,13 +76,29 @@ public class WikiDraftService {
      * Approve a Wiki page draft and merge/commit it to the official WikiPage database & vector store.
      * Incorporates optimistic locking validation to avoid write-conflicts.
      */
-    @Transactional
-    public WikiPageDraft approveDraft(Long draftId, String reviewerId) {
-        return approveDraft(draftId, reviewerId, false);
+    @org.springframework.transaction.annotation.Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
+    public void markDraftConflictNeedsRevision(Long draftId, String errorMsg, String reviewerId) {
+        wikiPageDraftRepository.findById(draftId).ifPresent(d -> {
+            d.setStatus(WikiPageDraftStatus.NEEDS_REVISION);
+            d.setReviewerNote(errorMsg);
+            wikiPageDraftRepository.save(d);
+            natsEventPublisher.publishWikiDraftUpdated(d.getId(), d.getTitle(), d.getSlug(), d.getWorkspaceId(), "NEEDS_REVISION", reviewerId);
+        });
     }
 
+    @Transactional
+    public WikiPageDraft approveDraft(Long draftId, String reviewerId) {
+        return approveDraft(draftId, reviewerId, false, false);
+    }
+
+    @Transactional
     public WikiPageDraft approveDraft(Long draftId, String reviewerId, boolean skipIssueDetection) {
-        log.info("[WikiDraftService] Approving draft ID: {} by {} (skipIssueDetection={})", draftId, reviewerId, skipIssueDetection);
+        return approveDraft(draftId, reviewerId, skipIssueDetection, false);
+    }
+
+    @Transactional
+    public WikiPageDraft approveDraft(Long draftId, String reviewerId, boolean skipIssueDetection, boolean force) {
+        log.info("[WikiDraftService] Approving draft ID: {} by {} (skipIssueDetection={}, force={})", draftId, reviewerId, skipIssueDetection, force);
         
         WikiPageDraft draft = wikiPageDraftRepository.findById(draftId)
                 .orElseThrow(() -> new IllegalArgumentException("Draft not found with ID: " + draftId));
@@ -99,22 +118,36 @@ public class WikiDraftService {
 
             // Optimistic lock check: Compare page current version with the draft base version
             if (draft.getBaseVersion() != null && !targetPage.getVersion().equals(draft.getBaseVersion())) {
-                String errorMsg = String.format(
-                        "Conflict detected! Page '%s' has been modified (version %d) since this draft was compiled (base version %d). Please re-compile/re-merge.",
-                        targetPage.getTitle(), targetPage.getVersion(), draft.getBaseVersion()
-                );
-                log.error("[WikiDraftService] " + errorMsg);
-                draft.setStatus(WikiPageDraftStatus.NEEDS_REVISION);
-                draft.setReviewerNote(errorMsg);
-                wikiPageDraftRepository.save(draft);
-                natsEventPublisher.publishWikiDraftUpdated(draft.getId(), draft.getTitle(), draft.getSlug(), draft.getWorkspaceId(), "NEEDS_REVISION", reviewerId);
-                throw new IllegalStateException(errorMsg);
+                if (force) {
+                    log.warn("[WikiDraftService] Optimistic lock conflict bypassed with force=true. Rebasing draft {} baseVersion from {} to {}",
+                            draftId, draft.getBaseVersion(), targetPage.getVersion());
+                    draft.setBaseVersion(targetPage.getVersion());
+                } else {
+                    String errorMsg = String.format(
+                            "Conflict detected! Page '%s' has been modified (version %d) since this draft was compiled (base version %d). Please re-compile/re-merge.",
+                            targetPage.getTitle(), targetPage.getVersion(), draft.getBaseVersion()
+                    );
+                    log.error("[WikiDraftService] " + errorMsg);
+                    if (self != null) {
+                        try {
+                            self.markDraftConflictNeedsRevision(draftId, errorMsg, reviewerId);
+                        } catch (Exception ex) {
+                            log.warn("[WikiDraftService] Failed to mark draft as NEEDS_REVISION in separate tx: {}", ex.getMessage());
+                        }
+                    } else {
+                        draft.setStatus(WikiPageDraftStatus.NEEDS_REVISION);
+                        draft.setReviewerNote(errorMsg);
+                        wikiPageDraftRepository.save(draft);
+                    }
+                    throw new IllegalStateException(errorMsg);
+                }
             }
 
             String resolvedWorkspaceId = ScopeNormalizer.normalizeWorkspace(draft.getWorkspaceId());
             String targetDeptId = ScopeNormalizer.normalizeDepartment(draft.getDepartmentId());
 
             log.info("[WikiDraftService] Updating existing page '{}' (ID: {})", targetPage.getTitle(), targetPage.getId());
+            ensureBaseRevisionExists(targetPage);
             targetPage.setTitle(draft.getTitle());
             targetPage.setContent(draft.getContent());
             targetPage.setTags(draft.getTags());
@@ -130,6 +163,7 @@ public class WikiDraftService {
             
             // JPA handles @Version increments automatically
             targetPage = wikiPageRepository.save(targetPage);
+            saveRevisionSnapshot(targetPage, draft.getReviewerNote() != null ? draft.getReviewerNote() : "Updated from draft " + draftId, reviewerId);
 
         } else {
             // This is a CREATE action
@@ -147,6 +181,7 @@ public class WikiDraftService {
                 draft.setWikiPageId(targetPage.getId());
                 draft.setBaseVersion(targetPage.getVersion());
                 
+                ensureBaseRevisionExists(targetPage);
                 targetPage.setTitle(draft.getTitle());
                 targetPage.setContent(draft.getContent());
                 targetPage.setTags(draft.getTags());
@@ -160,6 +195,7 @@ public class WikiDraftService {
                     targetPage.setSourceDocumentId(draft.getSourceDocumentId());
                 }
                 targetPage = wikiPageRepository.save(targetPage);
+                saveRevisionSnapshot(targetPage, draft.getReviewerNote() != null ? draft.getReviewerNote() : "Updated from draft " + draftId, reviewerId);
             } else {
                 log.info("[WikiDraftService] Creating new WikiPage '{}' from draft", draft.getTitle());
                 targetPage = WikiPage.builder()
@@ -178,6 +214,7 @@ public class WikiDraftService {
 
                 targetPage = wikiPageRepository.save(targetPage);
                 draft.setWikiPageId(targetPage.getId());
+                saveRevisionSnapshot(targetPage, "Initial publication from draft " + draftId, reviewerId != null ? reviewerId : draft.getAuthorId());
             }
         }
 
@@ -337,9 +374,10 @@ public class WikiDraftService {
         }
     }
 
-    // gemini-embedding-001 limit: 8192 tokens. At worst-case 2 chars/token (Vietnamese),
-    // 8000 chars ≈ 4000 tokens — safely below the limit even with the title prefix.
-    private static final int EMBED_CHUNK_CHARS = 8000;
+    // gemini-embedding-001 input limit: 2,048 tokens per text (excess is silently truncated by default;
+    // output_dimensionality is configured to 768 in application.properties).
+    // At ~2 chars/token for Vietnamese, 3,200 chars (~1,600 tokens) leaves headroom for the title prefix.
+    private static final int EMBED_CHUNK_CHARS = 3200;
 
     /**
      * Splits wiki page content into embedding-safe Document objects.
@@ -565,9 +603,14 @@ public class WikiDraftService {
                 for (java.util.Map.Entry<String, String> entry : titleToSlug.entrySet()) {
                     String titleKey = entry.getKey();   // already lowercase
                     String targetSlug = entry.getValue();
-                    // Skip very short titles (high false-positive rate) and self-references
-                    if (titleKey.length() < 5 || targetSlug.equals(fromSlug)) continue;
-                    if (contentForMention.contains(titleKey)) {
+                    // Skip empty/short titles and self-references
+                    if (titleKey.length() < 3 || targetSlug.equals(fromSlug)) continue;
+                    // Match whole-word boundary using Unicode word boundary regex
+                    java.util.regex.Pattern boundaryPattern = java.util.regex.Pattern.compile(
+                            "(?<![\\p{L}\\p{N}_])" + java.util.regex.Pattern.quote(titleKey) + "(?![\\p{L}\\p{N}_])",
+                            java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.UNICODE_CASE
+                    );
+                    if (boundaryPattern.matcher(contentForMention).find()) {
                         uniqueSlugs.add(targetSlug);
                     }
                 }
@@ -754,6 +797,12 @@ public class WikiDraftService {
         }
         draft.setStatus(WikiPageDraftStatus.PENDING);
         draft.setReviewerNote(null);
+        if (draft.getWikiPageId() != null) {
+            wikiPageRepository.findById(draft.getWikiPageId()).ifPresent(p -> {
+                draft.setBaseVersion(p.getVersion());
+                log.info("[WikiDraftService] Resubmitting revision: rebased draft ID {} baseVersion to {}", draftId, p.getVersion());
+            });
+        }
         String existingNote = draft.getNote() != null ? draft.getNote() : "";
         if (revisionNote != null && !revisionNote.isBlank()) {
             draft.setNote(existingNote.isBlank() ? revisionNote : existingNote + " | " + revisionNote);
@@ -834,5 +883,92 @@ public class WikiDraftService {
                 .user(content)
                 .call()
                 .content();
+    }
+
+    private void ensureBaseRevisionExists(WikiPage page) {
+        if (page == null || page.getId() == null) return;
+        int baseRevNum = page.getVersion() != null && page.getVersion() > 0 ? page.getVersion() : 1;
+        if (wikiPageRevisionRepository.findByWikiPageIdAndRevisionNumber(page.getId(), baseRevNum).isEmpty()) {
+            WikiPageRevision baseRev = WikiPageRevision.builder()
+                    .wikiPageId(page.getId())
+                    .revisionNumber(baseRevNum)
+                    .title(page.getTitle())
+                    .slug(page.getSlug())
+                    .content(page.getContent())
+                    .summary(page.getSummary())
+                    .changeSummary("Initial baseline snapshot")
+                    .revisedBy("system")
+                    .workspaceId(page.getWorkspaceId())
+                    .build();
+            wikiPageRevisionRepository.save(baseRev);
+            log.info("[WikiDraftService] Created baseline revision {} for page '{}' (ID: {})", baseRevNum, page.getTitle(), page.getId());
+        }
+    }
+
+    private void saveRevisionSnapshot(WikiPage page, String changeSummary, String revisedBy) {
+        if (page == null || page.getId() == null) return;
+        int revNum = page.getVersion() != null && page.getVersion() > 0 ? page.getVersion() : 1;
+        if (wikiPageRevisionRepository.findByWikiPageIdAndRevisionNumber(page.getId(), revNum).isPresent()) {
+            revNum = (int) wikiPageRevisionRepository.countByWikiPageId(page.getId()) + 1;
+        }
+        WikiPageRevision rev = WikiPageRevision.builder()
+                .wikiPageId(page.getId())
+                .revisionNumber(revNum)
+                .title(page.getTitle())
+                .slug(page.getSlug())
+                .content(page.getContent())
+                .summary(page.getSummary())
+                .changeSummary(changeSummary)
+                .revisedBy(revisedBy != null ? revisedBy : "system-user")
+                .workspaceId(page.getWorkspaceId())
+                .build();
+        wikiPageRevisionRepository.save(rev);
+        log.info("[WikiDraftService] Saved snapshot revision {} for page '{}' (ID: {})", revNum, page.getTitle(), page.getId());
+    }
+
+    /**
+     * Revert a WikiPage to a specific historical revision number.
+     */
+    @Transactional
+    public WikiPage revertWikiPage(Long pageId, Integer targetRevisionNumber, String revertedBy) {
+        WikiPage page = wikiPageRepository.findById(pageId)
+                .orElseThrow(() -> new IllegalArgumentException("Wiki page not found with ID: " + pageId));
+
+        WikiPageRevision targetRev = wikiPageRevisionRepository
+                .findByWikiPageIdAndRevisionNumber(pageId, targetRevisionNumber)
+                .orElseThrow(() -> new IllegalArgumentException("Revision " + targetRevisionNumber + " not found for page ID: " + pageId));
+
+        ensureBaseRevisionExists(page);
+
+        int currentRevNum = page.getVersion() != null && page.getVersion() > 0 ? page.getVersion() : 1;
+        int nextRevNum = currentRevNum + 1;
+
+        log.info("[WikiDraftService] Reverting page '{}' (ID: {}) from v{} to v{}",
+                page.getTitle(), pageId, currentRevNum, targetRevisionNumber);
+
+        page.setTitle(targetRev.getTitle());
+        page.setContent(targetRev.getContent());
+        page.setSummary(targetRev.getSummary());
+        page.setVersion(nextRevNum);
+        WikiPage savedPage = wikiPageRepository.save(page);
+
+        WikiPageRevision rollbackRev = WikiPageRevision.builder()
+                .wikiPageId(savedPage.getId())
+                .revisionNumber(nextRevNum)
+                .title(savedPage.getTitle())
+                .slug(savedPage.getSlug())
+                .content(savedPage.getContent())
+                .summary(savedPage.getSummary())
+                .changeSummary("Reverted to revision " + targetRevisionNumber)
+                .revisedBy(revertedBy != null ? revertedBy : "system-user")
+                .workspaceId(savedPage.getWorkspaceId())
+                .build();
+        wikiPageRevisionRepository.save(rollbackRev);
+
+        revectorizeWikiPage(savedPage, true);
+        refreshLinks(savedPage.getId(), savedPage.getSlug(), savedPage.getContent(), savedPage.getWorkspaceId());
+        rebuildIndexPage(savedPage.getWorkspaceId(), savedPage.getDepartmentId());
+
+        return savedPage;
     }
 }

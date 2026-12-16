@@ -2,17 +2,17 @@ package com.security.security;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.ActiveProfiles;
 
 @SpringBootTest
 @ActiveProfiles("test")
 class ApplicationTests {
 
-	@MockBean
+	@MockitoBean
 	private org.springframework.ai.vectorstore.VectorStore vectorStore;
 
-	@MockBean
+	@MockitoBean
 	private io.nats.client.Connection natsConnection;
 
 	@Test
