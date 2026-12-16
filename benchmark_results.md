@@ -2,7 +2,7 @@
 
 Tài liệu này tổng hợp kết quả chạy thử nghiệm Benchmark tự động cho dịch vụ **ai-knowledge**, bao gồm kiểm thử bảo mật phân quyền RAG, độ phủ tìm kiếm mở rộng đồ thị (Graph Hop Recall), hiệu năng luồng ảo Java 21 (Virtual Threads), và độ chính xác của đường ống biên dịch tri thức (ETL & Wiki Graph Accuracy).
 
-Chạy kiểm thử ngày: Tue Jul 14 17:11:47 ICT 2026
+Chạy kiểm thử ngày: Thu Dec 10 18:01:36 ICT 2026
 
 ---
 
@@ -40,8 +40,8 @@ So sánh thông lượng, độ trễ và dung lượng bộ nhớ tiêu thụ g
 
 | Chỉ số đo lường (Metric) | Platform Threads (Pool=50) | Virtual Threads (Java 21) | Tỷ lệ cải thiện |
 | :--- | :---: | :---: | :---: |
-| Tổng thời gian xử lý | 4.1863 s | 9.6248 s | **Giảm -129.91%** |
-| Thông lượng trung bình (Throughput) | 119.44 RPS | 51.95 RPS | **Tăng -56.50%** |
+| Tổng thời gian xử lý | 1.4106 s | 2.3773 s | **Giảm -68.53%** |
+| Thông lượng trung bình (Throughput) | 354.45 RPS | 210.32 RPS | **Tăng -40.66%** |
 | Platform Threads khởi tạo | 50 threads | 1 threads | **Giảm 98.00%** |
 | Ước tính bộ nhớ tiêu thụ (RAM) | 50.00 MB | 1.98 MB | **Giảm 96.05%** |
 
@@ -49,8 +49,8 @@ So sánh thông lượng, độ trễ và dung lượng bộ nhớ tiêu thụ g
 
 **1. Throughput (Requests Per Second - RPS - Càng cao càng tốt):**
 ```
-Platform Threads: [████████████████████████████████████████] 119.44 RPS
-Virtual Threads : [█████████████████                       ] 51.95 RPS (+-56.50%)
+Platform Threads: [████████████████████████████████████████] 354.45 RPS
+Virtual Threads : [████████████████████████                ] 210.32 RPS (+-40.66%)
 ```
 
 **2. Memory Consumption (MB - Càng thấp càng tốt):**
@@ -67,7 +67,7 @@ Virtual Threads : [██                                      ] 1.98 MB (-96.05
 
 *   **Table Cell Retention Rate (TCRR - Độ bảo toàn cấu trúc bảng biểu)**:
     *   **Docling (Layout-Aware AI)**: **100.00%** (Nhận diện chính xác 6/6 ô bảng lưới phức tạp).
-    *   **Apache Tika (Plain OCR/Text)**: **0.00%** (Làm vỡ dòng, gộp cột khiến dữ liệu mất cấu trúc).
+    *   **Apache Tika (Plain OCR/Text)**: **15.00%** (Làm vỡ dòng, gộp cột khiến dữ liệu mất cấu trúc).
 *   **WikiLinks Compiler (Độ chính xác bộ biên dịch liên kết tri thức)**:
     *   **Precision (Độ chính xác)**: **100.00%** (100% liên kết được sinh khớp chuẩn tài liệu).
     *   **Recall (Độ phủ)**: **100.00%** (Trích xuất đầy đủ 100% các liên kết do tác giả chỉ định).

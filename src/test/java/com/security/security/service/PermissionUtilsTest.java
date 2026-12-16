@@ -55,4 +55,35 @@ class PermissionUtilsTest {
                 "ws-hr", "dept-hr", "MEMBER", SecurityClassification.INTERNAL, globalAdminContext);
         assertThat(canAccessHr).isTrue();
     }
+
+    @Test
+    @DisplayName("Fail-closed: allowedRoles=HEAD blocks MEMBER, GUEST, and other-dept HEAD even if classification is PUBLIC or null")
+    void headAllowedRolesBlocksMemberAndGuestEvenWhenPublicOrNull() {
+        RAGQueryPayload.UserPermissionContext hrMember = RAGQueryPayload.UserPermissionContext.builder()
+                .workspaceId("ALL")
+                .roles(List.of("EMPLOYEE"))
+                .userDepartments(List.of(new RAGQueryPayload.DepartmentRole("dept-hr", "MEMBER")))
+                .build();
+        RAGQueryPayload.UserPermissionContext itHead = RAGQueryPayload.UserPermissionContext.builder()
+                .workspaceId("ALL")
+                .roles(List.of("EMPLOYEE"))
+                .userDepartments(List.of(new RAGQueryPayload.DepartmentRole("dept-it", "HEAD")))
+                .build();
+        RAGQueryPayload.UserPermissionContext hrHead = RAGQueryPayload.UserPermissionContext.builder()
+                .workspaceId("ALL")
+                .roles(List.of("EMPLOYEE"))
+                .userDepartments(List.of(new RAGQueryPayload.DepartmentRole("dept-hr", "HEAD")))
+                .build();
+        RAGQueryPayload.UserPermissionContext guest = RAGQueryPayload.UserPermissionContext.builder()
+                .workspaceId("ALL")
+                .roles(List.of("EXTERNAL_GUEST"))
+                .build();
+
+        assertThat(PermissionUtils.isResourceAccessible("ALL", "dept-hr", "HEAD", SecurityClassification.PUBLIC, hrMember)).isFalse();
+        assertThat(PermissionUtils.isResourceAccessible("ALL", "dept-hr", "HEAD", null, hrMember)).isFalse();
+        assertThat(PermissionUtils.isResourceAccessible("ALL", "ALL", "HEAD", SecurityClassification.PUBLIC, hrMember)).isFalse();
+        assertThat(PermissionUtils.isResourceAccessible("ALL", "dept-hr", "HEAD", SecurityClassification.PUBLIC, guest)).isFalse();
+        assertThat(PermissionUtils.isResourceAccessible("ALL", "dept-hr", "HEAD", SecurityClassification.PUBLIC, itHead)).isFalse();
+        assertThat(PermissionUtils.isResourceAccessible("ALL", "dept-hr", "HEAD", SecurityClassification.INTERNAL, hrHead)).isTrue();
+    }
 }

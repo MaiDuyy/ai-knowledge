@@ -14,6 +14,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.redis.core.ListOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
@@ -99,7 +100,7 @@ class PostProcessingCoordinatorDebounceTest {
         trigger.enqueue(701L, "workspace-alpha", "user-123");
 
         verify(listOperations).rightPush(eq("mrp:debounce:queue:workspace-alpha"), eq("701:user-123"));
-        verify(redisTemplate).expire(eq("mrp:debounce:queue:workspace-alpha"), any());
+        verify(redisTemplate).expire(eq("mrp:debounce:queue:workspace-alpha"), any(Duration.class));
     }
 
     @Test

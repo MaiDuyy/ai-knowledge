@@ -33,7 +33,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -101,7 +101,7 @@ class GoldenDatasetMongoEvaluationBenchmarkTest {
         registry.add("spring.data.redis.url", () ->
                 System.getenv().getOrDefault("REDIS_URL", "redis://localhost:6379"));
         registry.add("spring.autoconfigure.exclude", () ->
-                "org.springframework.ai.autoconfigure.vectorstore.pgvector.PgVectorStoreAutoConfiguration,"
+                "org.springframework.ai.vectorstore.pgvector.autoconfigure.PgVectorStoreAutoConfiguration,"
                         + "org.springframework.ai.vectorstore.mongodb.autoconfigure.MongoDBAtlasVectorStoreAutoConfiguration");
 
         // Gemini key: env/system property first (do not bake secrets into Java)
@@ -125,13 +125,13 @@ class GoldenDatasetMongoEvaluationBenchmarkTest {
         return null;
     }
 
-    @MockBean
+    @MockitoBean
     private org.springframework.ai.vectorstore.VectorStore vectorStore;
 
-    @MockBean
+    @MockitoBean
     private io.nats.client.Connection natsConnection;
 
-    @MockBean
+    @MockitoBean
     private com.security.security.client.WorkspaceServiceClient workspaceServiceClient;
 
     @Autowired

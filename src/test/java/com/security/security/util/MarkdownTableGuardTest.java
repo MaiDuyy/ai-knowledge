@@ -105,3 +105,4 @@ class MarkdownTableGuardTest {
         assertThat(result.content()).contains("| /users | GET |");
     }
 }
+

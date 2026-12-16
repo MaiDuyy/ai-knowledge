@@ -115,3 +115,4 @@ class MrpRefineContinuationAndWikilinkTest {
         assertThat(result).contains("[[Zero Trust Model]] requires continuous verification.");
     }
 }
+

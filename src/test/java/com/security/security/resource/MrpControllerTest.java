@@ -227,7 +227,7 @@ class MrpControllerTest {
         ResponseEntity<SourceCompilationPlan> response = mrpController.compileDocument(
                 documentId, workspaceId, autoApprove, userId, "WORKSPACE_MEMBER", null);
 
-        assertThat(response.getStatusCodeValue()).isEqualTo(202);
+        assertThat(response.getStatusCode().value()).isEqualTo(202);
         assertThat(response.getBody()).isNotNull();
         assertThat(response.getBody().getStatus()).isEqualTo(com.security.security.entity.enumeration.SourceCompilationStatus.PROCESSING);
     }
@@ -278,7 +278,7 @@ class MrpControllerTest {
         // Execute
         ResponseEntity<?> response = mrpController.getWikiGraph(workspaceId, userId, userRoles, null);
 
-        assertThat(response.getStatusCodeValue()).isEqualTo(200);
+        assertThat(response.getStatusCode().value()).isEqualTo(200);
         com.security.security.dto.WikiGraphDto body = (com.security.security.dto.WikiGraphDto) response.getBody();
         assertThat(body).isNotNull();
         
@@ -320,7 +320,7 @@ class MrpControllerTest {
         ResponseEntity<java.util.List<WikiPageRevision>> resp = mrpController.getWikiPageRevisions(
                 1L, "user-1", "[\"MEMBER\"]", "[]");
 
-        assertThat(resp.getStatusCodeValue()).isEqualTo(200);
+        assertThat(resp.getStatusCode().value()).isEqualTo(200);
         assertThat(resp.getBody()).hasSize(1);
         assertThat(resp.getBody().get(0).getRevisionNumber()).isEqualTo(1);
     }
@@ -351,7 +351,7 @@ class MrpControllerTest {
         ResponseEntity<WikiPage> resp = mrpController.revertWikiPage(
                 1L, 1, "user-1", "[\"MEMBER\"]", "[]");
 
-        assertThat(resp.getStatusCodeValue()).isEqualTo(200);
+        assertThat(resp.getStatusCode().value()).isEqualTo(200);
         assertThat(resp.getBody().getVersion()).isEqualTo(2);
     }
 }

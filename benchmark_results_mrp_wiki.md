@@ -1,6 +1,6 @@
 # SecWiki-Bench v2 — MRP & WikiLink Benchmark Report
 
-**Generated:** 2026-07-14T10:59:02.735805800Z
+**Generated:** 2026-12-10T10:55:12.673648600Z
 
 **Methodology:** [Ragas, TruLens, GERBIL, LLMStructBench, AgentBench]
 
@@ -10,7 +10,8 @@
 
 | Metric | Value |
 |--------|-------|
-| `faithfulness` | 1.0000 |
+| `goldenManifestVersion` | 2.0 |
+| `goldenDocumentCount` | 40.0000 |
 
 ## 2. WikiLink Entity Linking (GERBIL)
 
@@ -18,7 +19,26 @@ _No data recorded._
 
 ## 3. Agent Robustness (AgentBench)
 
-_No data recorded._
+| Metric | Value |
+|--------|-------|
+| `reduceSchemaCompliance` | 1.0000 |
+| `stateMachineCompliance` | 1.0000 |
+| `mapSchemaCompliance` | 1.0000 |
+| `failureRecoveryHandled` | 1.0000 |
+| `retrySuccessRate` | 1.0000 |
+| `goldenDocumentCount` | 40.0000 |
+
+**Details:**
+
+```json
+{
+  "statusFlow" : "PROCESSING -> PENDING_REVIEW -> DONE",
+  "virtualThreadChunksDone" : 1,
+  "invalidMapSchemaCompliance" : 0.2,
+  "errorChunksOnLlmFailure" : 1,
+  "retryAttempts" : 2
+}
+```
 
 ---
 
@@ -26,14 +46,14 @@ _No data recorded._
 
 | Suite | Key Metric | Value | Threshold | Status |
 |-------|-----------|-------|-----------|--------|
-| MRP | faithfulness | 1.000 | 0.9 | PASS |
+| MRP | faithfulness | N/A | 0.9 | SKIP |
 | MRP | groundedness | N/A | 0.9 | SKIP |
 | MRP | answerRelevancy | N/A | 0.6 | SKIP |
 | MRP | extractionF1 | N/A | 0.7 | SKIP |
 | WikiLink | linkF1 | N/A | 0.8 | SKIP |
 | WikiLink | nilCount | N/A | 0.0 | SKIP |
-| Robustness | retrySuccessRate | N/A | 1.0 | SKIP |
-| Robustness | stateMachineCompliance | N/A | 1.0 | SKIP |
+| Robustness | retrySuccessRate | 1.000 | 1.0 | PASS |
+| Robustness | stateMachineCompliance | 1.000 | 1.0 | PASS |
 
 ## Methodology Reference
 
@@ -47,4 +67,4 @@ _No data recorded._
 
 ---
 
-*Artifacts: `C:\Users\tizga\AppData\Local\Temp\junit10966237428702470027/mrp-wiki/2026-07-14_17-59/mrp-wiki-benchmark-report.json`, `C:\Users\tizga\AppData\Local\Temp\junit10966237428702470027/mrp-wiki/2026-07-14_17-59/mrp-wiki-benchmark-report.md`, `benchmark/mrp-wiki/latest/manifest.json`*
+*Artifacts: `benchmark/mrp-wiki/2026-12-10_17-55/mrp-wiki-benchmark-report.json`, `benchmark/mrp-wiki/2026-12-10_17-55/mrp-wiki-benchmark-report.md`, `benchmark/mrp-wiki/latest/manifest.json`*

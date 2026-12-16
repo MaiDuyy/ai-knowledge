@@ -12,7 +12,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.ActiveProfiles;
 
 import java.util.*;
@@ -29,10 +29,10 @@ class WikiLinkResolutionBenchmarkTest {
 
     private static final Logger log = LoggerFactory.getLogger(WikiLinkResolutionBenchmarkTest.class);
 
-    @MockBean
+    @MockitoBean
     private org.springframework.ai.vectorstore.VectorStore vectorStore;
 
-    @MockBean
+    @MockitoBean
     private io.nats.client.Connection natsConnection;
 
     @Autowired

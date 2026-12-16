@@ -109,3 +109,4 @@ class MarkdownLinkUtilsTest {
         assertThat(result).isEqualTo(markdown);
     }
 }
+
