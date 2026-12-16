@@ -138,3 +138,4 @@ public final class MarkdownLinkUtils {
         return currentMarkdown;
     }
 }
+

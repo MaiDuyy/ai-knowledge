@@ -22,3 +22,4 @@ public interface WikiPageRevisionRepository extends JpaRepository<WikiPageRevisi
     @Transactional
     void deleteByWikiPageId(Long wikiPageId);
 }
+

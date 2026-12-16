@@ -15,6 +15,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.web.bind.annotation.*;
 import reactor.core.publisher.Flux;
 
@@ -48,7 +49,7 @@ public class AgentController {
      * Header:       x-user-id (injected by ws-gateway)
      */
     @PostMapping(value = "/chat", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public Flux<String> agentChat(
+    public Flux<ServerSentEvent<String>> agentChat(
             @RequestBody AgentRequest request,
             @RequestHeader(value = "x-user-id", defaultValue = "system-user") String userId,
             @RequestHeader(value = "x-user-role", required = false) String role,
@@ -110,7 +111,7 @@ public class AgentController {
         if (wsId == null || wsId.isBlank()) {
             wsId = workspaceId;
         }
-        if (wsId == null || wsId.isBlank() || "all".equalsIgnoreCase(wsId) || "GLOBAL".equalsIgnoreCase(wsId)) {
+        if ("ALL".equals(com.security.security.service.ScopeNormalizer.normalizeWorkspace(wsId))) {
             if (hasHeadRole) {
                 wsId = "ALL";
             } else {
@@ -131,11 +132,15 @@ public class AgentController {
 
         llmRateLimiterService.acquireAgentChat();
         try {
-            return agentService.runAgent(finalConversationId, request.getMessage(), userId, chatId, request.getProvider(), request.getSkillId(), permissions)
-                    .onErrorResume(e -> {
-                         log.error("[AgentController] Agent error: {}", e.getMessage());
-                         return Flux.just("Đã xảy ra lỗi khi xử lý yêu cầu. Vui lòng thử lại.");
-                    })
+            Flux<String> tokenStream = agentService.runAgent(
+                    finalConversationId,
+                    request.getMessage(),
+                    userId,
+                    chatId,
+                    request.getProvider(),
+                    request.getSkillId(),
+                    permissions);
+            return SseStreamHelper.wrapWithHeartbeatAndError(tokenStream, objectMapper, "AgentController")
                     .doFinally(signalType -> llmRateLimiterService.releaseAgentChat());
         } catch (Exception e) {
             llmRateLimiterService.releaseAgentChat();
@@ -148,7 +153,7 @@ public class AgentController {
      */
     @PostMapping(value = "/admin/chat", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     @org.springframework.security.access.prepost.PreAuthorize("hasAnyRole('ADMIN', 'SUPER_ADMIN')")
-    public Flux<String> adminAgentChat(
+    public Flux<ServerSentEvent<String>> adminAgentChat(
             @RequestBody AgentRequest request,
             @RequestHeader(value = "x-user-id", defaultValue = "system-user") String userId,
             @RequestHeader(value = "x-user-role", required = false) String role,
@@ -215,11 +220,15 @@ public class AgentController {
 
         llmRateLimiterService.acquireAgentChat();
         try {
-            return agentService.runAgent(finalConversationId, request.getMessage(), userId, chatId, request.getProvider(), request.getSkillId(), permissions)
-                    .onErrorResume(e -> {
-                         log.error("[AgentController Admin] Agent error: {}", e.getMessage());
-                         return Flux.just("Đã xảy ra lỗi khi xử lý yêu cầu. Vui lòng thử lại.");
-                    })
+            Flux<String> tokenStream = agentService.runAgent(
+                    finalConversationId,
+                    request.getMessage(),
+                    userId,
+                    chatId,
+                    request.getProvider(),
+                    request.getSkillId(),
+                    permissions);
+            return SseStreamHelper.wrapWithHeartbeatAndError(tokenStream, objectMapper, "AgentController Admin")
                     .doFinally(signalType -> llmRateLimiterService.releaseAgentChat());
         } catch (Exception e) {
             llmRateLimiterService.releaseAgentChat();

@@ -215,3 +215,4 @@ public final class MarkdownTableGuard {
         }
     }
 }
+

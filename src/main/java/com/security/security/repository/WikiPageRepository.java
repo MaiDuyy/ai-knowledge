@@ -73,6 +73,18 @@ public interface WikiPageRepository extends JpaRepository<WikiPage, Long> {
         return results.isEmpty() ? Optional.empty() : Optional.of(results.get(0));
     }
 
+    /**
+     * Find all wiki pages matching a slug ordered with the preferred workspace first.
+     * AI agent tools filter candidates via {@code isPageAccessible} so department-scoped
+     * pages sharing a slug namespace are not hidden by a global workspace filter.
+     */
+    default List<WikiPage> findSlugCandidates(String slug, String preferredWorkspaceId) {
+        String target = (preferredWorkspaceId != null && !preferredWorkspaceId.isBlank()
+                         && !"ALL".equals(com.security.security.service.ScopeNormalizer.normalizeWorkspace(preferredWorkspaceId)))
+                ? preferredWorkspaceId.trim() : "";
+        return findBySlugGlobalInternal(slug, target, Pageable.unpaged());
+    }
+
     @Query("SELECT w FROM WikiPage w WHERE ("
          + "(:workspaceId = 'ALL' AND (w.workspaceId = 'ALL' OR w.workspaceId = 'GLOBAL' OR w.workspaceId = '' OR w.workspaceId IS NULL OR w.workspaceId = 'default-workspace' OR w.workspaceId = 'workspace-default') AND (w.departmentId = 'ALL' OR w.departmentId = 'GLOBAL' OR w.departmentId IS NULL OR w.departmentId = ''))"
          + "OR (:workspaceId != 'ALL' AND ("

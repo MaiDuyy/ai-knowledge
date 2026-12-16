@@ -342,6 +342,17 @@ public class MrpController {
         if (payload.containsKey("tags") && payload.get("tags") != null) draft.setTags(payload.get("tags"));
         if (payload.containsKey("note") && payload.get("note") != null) draft.setNote(payload.get("note"));
 
+        if (payload.containsKey("baseVersion") && payload.get("baseVersion") != null) {
+            try {
+                draft.setBaseVersion(Integer.parseInt(payload.get("baseVersion")));
+            } catch (NumberFormatException ignored) {}
+        } else if (draft.getWikiPageId() != null) {
+            wikiPageRepository.findById(draft.getWikiPageId()).ifPresent(p -> {
+                draft.setBaseVersion(p.getVersion());
+                log.info("[MrpController] Rebased draft ID {} baseVersion to latest page version: {}", draftId, p.getVersion());
+            });
+        }
+
         WikiPageDraft saved = wikiPageDraftRepository.save(draft);
         return ResponseEntity.ok(saved);
     }
@@ -353,11 +364,12 @@ public class MrpController {
     @PostMapping("/drafts/{draftId}/approve")
     public ResponseEntity<WikiPageDraft> approveDraft(
             @PathVariable Long draftId,
+            @RequestParam(value = "force", defaultValue = "false") boolean force,
             @RequestHeader(value = "x-user-id", defaultValue = "system-user") String userId,
             @RequestHeader(value = "x-user-roles", required = false) String userRolesHeader,
             @RequestHeader(value = "x-user-departments", required = false) String userDepartmentsHeader) {
         
-        log.info("[MrpController] Approving draft ID: {} by user: {}", draftId, userId);
+        log.info("[MrpController] Approving draft ID: {} by user: {} (force={})", draftId, userId, force);
         
         WikiPageDraft draft = wikiPageDraftRepository.findById(draftId)
                 .orElseThrow(() -> new IllegalArgumentException("Draft not found with ID: " + draftId));
@@ -378,7 +390,7 @@ public class MrpController {
             throw new AccessDeniedException("You do not have permission to review this wiki page draft.");
         }
 
-        WikiPageDraft approvedDraft = wikiDraftService.approveDraft(draftId, userId);
+        WikiPageDraft approvedDraft = wikiDraftService.approveDraft(draftId, userId, false, force);
         return ResponseEntity.ok(approvedDraft);
     }
 

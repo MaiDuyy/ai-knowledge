@@ -31,10 +31,12 @@ import java.util.*;
 public class AppConfigService {
 
     // ── Config key constants ─────────────────────────────────────────────────
-    public static final String LLM_PROVIDER_KEY       = "llm_provider";       // gemini | openai | anthropic
-    public static final String LLM_API_KEY_KEY        = "llm_api_key";        // encrypted
-    public static final String LLM_MODEL_KEY          = "llm_model";          // e.g. gemini-2.0-flash
-    public static final String LLM_BASE_URL_KEY       = "llm_base_url";       // custom endpoint (optional)
+    public static final String LLM_PROVIDER_KEY        = "llm_provider";        // gemini | openai | anthropic
+    public static final String LLM_API_KEY_KEY         = "llm_api_key";         // encrypted
+    public static final String LLM_API_KEYS_KEY        = "llm_api_keys";        // encrypted comma-separated backup keys
+    public static final String LLM_MODEL_KEY           = "llm_model";           // e.g. gemini-3.5-flash-lite
+    public static final String LLM_FALLBACK_MODELS_KEY = "llm_fallback_models"; // comma-separated fallback model chain
+    public static final String LLM_BASE_URL_KEY        = "llm_base_url";        // custom endpoint (optional)
 
     public static final String EMBEDDING_PROVIDER_KEY = "embedding_provider"; // google | openai
     public static final String EMBEDDING_API_KEY_KEY  = "embedding_api_key";  // encrypted
@@ -54,13 +56,14 @@ public class AppConfigService {
     /** Keys whose values must be encrypted when stored. */
     private static final Set<String> SENSITIVE_KEYS = Set.of(
             LLM_API_KEY_KEY,
+            LLM_API_KEYS_KEY,
             EMBEDDING_API_KEY_KEY,
             VISION_API_KEY_KEY
     );
 
     /** All UI-configurable keys. */
     public static final List<String> ALL_CONFIG_KEYS = List.of(
-            LLM_PROVIDER_KEY, LLM_API_KEY_KEY, LLM_MODEL_KEY, LLM_BASE_URL_KEY,
+            LLM_PROVIDER_KEY, LLM_API_KEY_KEY, LLM_API_KEYS_KEY, LLM_MODEL_KEY, LLM_FALLBACK_MODELS_KEY, LLM_BASE_URL_KEY,
             EMBEDDING_PROVIDER_KEY, EMBEDDING_API_KEY_KEY, EMBEDDING_MODEL_KEY, EMBEDDING_BASE_URL_KEY,
             VISION_PROVIDER_KEY, VISION_API_KEY_KEY, VISION_MODEL_KEY, VISION_BASE_URL_KEY,
             MRP_AUTO_APPROVE_KEY, CHUNK_SIZE_KEY, CHUNK_OVERLAP_KEY, SESSION_TIMEOUT_KEY

@@ -25,6 +25,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import java.time.LocalDateTime;
 import java.util.*;
@@ -85,6 +86,7 @@ public class MrpPipelineService {
     private final NatsEventPublisher natsEventPublisher;
     private final TransactionTemplate transactionTemplate;
     private final ObjectProvider<PostProcessingCoordinator> postProcessingCoordinatorProvider;
+    private final AtomicBoolean pgTrgmAvailable = new AtomicBoolean(true);
 
     public MrpPipelineService(
             LlmFactory llmFactory,
@@ -1400,13 +1402,16 @@ public class MrpPipelineService {
         if (candidateName == null || candidateName.isBlank()) {
             return Collections.emptyList();
         }
-        try {
-            List<WikiPage> nativeResults = wikiPageRepository.findSimilarPagesByTitle(workspaceId, candidateName.trim(), 0.25, limit);
-            if (nativeResults != null && !nativeResults.isEmpty()) {
-                return nativeResults;
+        if (pgTrgmAvailable.get()) {
+            try {
+                List<WikiPage> nativeResults = wikiPageRepository.findSimilarPagesByTitle(workspaceId, candidateName.trim(), 0.25, limit);
+                if (nativeResults != null && !nativeResults.isEmpty()) {
+                    return nativeResults;
+                }
+            } catch (Exception e) {
+                pgTrgmAvailable.set(false);
+                log.info("[MRP Pipeline] Native pg_trgm similarity query unavailable, falling back to memory matching: {}", e.getMessage());
             }
-        } catch (Exception e) {
-            log.debug("[MRP Pipeline] Native similarity query unavailable, falling back to memory matching: {}", e.getMessage());
         }
 
         // Fallback for H2 or environments without pg_trgm

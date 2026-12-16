@@ -7,6 +7,7 @@ import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
@@ -120,7 +121,7 @@ public class ImageProcessingService {
         List<ExtractedImage> images = new ArrayList<>();
         int[] imageIndex = new int[]{0};
 
-        try (PDDocument document = PDDocument.load(fileData)) {
+        try (PDDocument document = Loader.loadPDF(fileData)) {
             for (int pageNum = 0; pageNum < document.getNumberOfPages(); pageNum++) {
                 PDPage page = document.getPage(pageNum);
                 PDResources resources = page.getResources();
@@ -130,8 +131,8 @@ public class ImageProcessingService {
                 List<COSName> orderedNames = new ArrayList<>();
                 try {
                     PDFStreamParser parser = new PDFStreamParser(page);
-                    parser.parse();
-                    List<Object> tokens = parser.getTokens();
+                    List<Object> tokens = parser.parse();
+
                     for (int i = 0; i < tokens.size(); i++) {
                         Object token = tokens.get(i);
                         if (token instanceof Operator op) {
@@ -733,6 +734,17 @@ public class ImageProcessingService {
         }
 
         if (tags.isEmpty()) {
+            if (pageResults != null && !pageResults.isEmpty()) {
+                StringBuilder sb = new StringBuilder(blockContent);
+                for (ProcessedImageResult r : pageResults) {
+                    if (!r.isSkipped() && r.getSourceImage() != null) {
+                        SourceImage img = r.getSourceImage();
+                        String alt = sanitizeCaptionForAlt(img.getCaption());
+                        sb.append(String.format("\n\n![%s](image://%s)\n", alt, img.getId().toString()));
+                    }
+                }
+                return sb.toString();
+            }
             return blockContent;
         }
 
@@ -830,6 +842,19 @@ public class ImageProcessingService {
             lastPos = tag.end;
         }
         sb.append(blockContent.substring(lastPos));
+
+        // Append any remaining unmatched images from this page so they are never lost
+        for (int i = 0; i < pageResults.size(); i++) {
+            if (!resMatched[i]) {
+                ProcessedImageResult r = pageResults.get(i);
+                if (!r.isSkipped() && r.getSourceImage() != null) {
+                    SourceImage img = r.getSourceImage();
+                    String alt = sanitizeCaptionForAlt(img.getCaption());
+                    sb.append(String.format("\n\n![%s](image://%s)\n", alt, img.getId().toString()));
+                }
+            }
+        }
+
         return sb.toString();
     }
 

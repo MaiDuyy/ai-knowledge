@@ -1,6 +1,7 @@
 package com.security.security.provider;
 
 import com.google.genai.Client;
+import com.security.security.ai.config.GeminiOptionsHelper;
 import com.security.security.config.AgentToolConfig;
 import com.security.security.service.AppConfigService;
 import lombok.extern.slf4j.Slf4j;
@@ -30,11 +31,20 @@ public class GeminiProvider implements LlmProvider {
     private final ChatMemory chatMemory;
     private final AppConfigService configService;
 
-    @Value( "${spring.ai.google.genai.api-key}")
+    @Value("${spring.ai.google.genai.api-key}")
     private String defaultApiKey;
 
-    @Value( "${spring.ai.google.genai.chat.options.model:gemini-2.0-flash}")
+    @Value("${spring.ai.google.genai.chat.options.model:gemini-2.0-flash}")
     private String defaultModel;
+
+    @Value("${llm.gemini.max-output-tokens:8192}")
+    private int maxOutputTokens = GeminiOptionsHelper.DEFAULT_MAX_OUTPUT_TOKENS;
+
+    @Value("${llm.gemini.thinking-level:LOW}")
+    private String thinkingLevel = GeminiOptionsHelper.DEFAULT_GEMINI3_THINKING_LEVEL.name();
+
+    @Value("${llm.gemini.thinking-budget:1024}")
+    private int thinkingBudget = GeminiOptionsHelper.DEFAULT_GEMINI25_THINKING_BUDGET;
 
     public GeminiProvider(ChatClient chatClient,
                           ChatMemory chatMemory,
@@ -58,40 +68,10 @@ public class GeminiProvider implements LlmProvider {
     }
 
     /**
-     * Effective ChatClient: if DB has a different api-key, build a fresh
-     * GoogleGenAiChatModel wired with that key. Otherwise reuse the
-     * auto-configured bean (no extra bean allocation per call).
+     * Effective ChatClient: delegates to the primary ChatClient backed by FailoverChatModel,
+     * which resolves DB API keys, backup key pools, and fallback model chains centrally.
      */
     private ChatClient resolveClient(String model) {
-        String dbKey = configService.getOrNull(AppConfigService.LLM_API_KEY_KEY);
-        boolean useDbKey = dbKey != null && !dbKey.isBlank() && !dbKey.equals(defaultApiKey);
-
-        if (useDbKey) {
-            log.debug("[GeminiProvider] Using DB api-key override for model: {}", model);
-
-            // 1. Create the native Google Gen AI Client with the DB key
-            Client genAiClient = Client.builder()
-                    .apiKey(dbKey)
-                    .build();
-
-            // 2. Build the chat options
-            GoogleGenAiChatOptions options = GoogleGenAiChatOptions.builder()
-                    .model(model)
-                    .temperature(0.5)
-                    .build();
-
-            // 3. Build the chat model using the model builder
-            GoogleGenAiChatModel dynamicModel = GoogleGenAiChatModel.builder()
-                    .genAiClient(genAiClient)
-                    .defaultOptions(options)
-                    // .retryTemplate(retryTemplate)             // Recommended (see note below)
-                    // .observationRegistry(observationRegistry) // Recommended (see note below)
-                    .build();
-
-            // 4. Return the configured ChatClient
-            return ChatClient.builder(dynamicModel).build();
-        }
-
         return defaultChatClient;
     }
 
@@ -106,32 +86,37 @@ public class GeminiProvider implements LlmProvider {
         String safeConversationId = sanitizeConversationId(conversationId);
         MessageChatMemoryAdvisor memoryAdvisor = MessageChatMemoryAdvisor
                 .builder(chatMemory)
-                .conversationId(safeConversationId)
                 .build();
 
         ChatClient client = resolveClient(model);
 
-        // Pass model as runtime option so auto-configured ChatClient also respects DB selection
-        GoogleGenAiChatOptions runtimeOptions = GoogleGenAiChatOptions.builder()
-                .model(model)
-                .build();
+        // Pass model, maxOutputTokens, and model-family-aware thinking config as runtime options
+        GoogleGenAiChatOptions.Builder runtimeOptions = GoogleGenAiChatOptions.builder()
+                .model(model);
+        GeminiOptionsHelper.applyModelAwareOptions(
+                runtimeOptions,
+                model,
+                maxOutputTokens,
+                GeminiOptionsHelper.parseThinkingLevel(thinkingLevel),
+                thinkingBudget);
 
         ChatClient.ChatClientRequestSpec spec = client.prompt()
                 .system(systemPrompt)
                 .user(userMessage)
-                .advisors(memoryAdvisor)
+                .advisors(a -> a.advisors(memoryAdvisor).param(ChatMemory.CONVERSATION_ID, safeConversationId))
                 .options(runtimeOptions);
 
         if (tools != null) {
             spec = spec.tools(tools);
         }
 
-        return spec.stream().content()
-                .onErrorResume(e -> {
-                    log.warn("[GeminiProvider] Stream interrupted ({}): {}",
-                            e.getClass().getSimpleName(), e.getMessage());
-                    return Flux.empty();
-                });
+        // Preserve upstream errors and check finishReason so callers never mistake a truncated/failed
+        // stream for a clean completion.
+        return GeminiOptionsHelper.extractTextAndValidateFinishReason(
+                        spec.stream().chatResponse(),
+                        "GeminiProvider")
+                .doOnError(e -> log.warn("[GeminiProvider] Stream interrupted ({}): {}",
+                        e.getClass().getSimpleName(), e.getMessage()));
     }
 
     // ── callChat ──────────────────────────────────────────────────────────────
@@ -148,6 +133,12 @@ public class GeminiProvider implements LlmProvider {
         GoogleGenAiChatOptions.Builder optionsBuilder = GoogleGenAiChatOptions.builder()
                 .model(model)
                 .temperature(0.1);
+        GeminiOptionsHelper.applyModelAwareOptions(
+                optionsBuilder,
+                model,
+                maxOutputTokens,
+                GeminiOptionsHelper.parseThinkingLevel(thinkingLevel),
+                thinkingBudget);
 
         if (isGemini) {
             optionsBuilder.responseMimeType("application/json");
@@ -157,7 +148,7 @@ public class GeminiProvider implements LlmProvider {
             return client.prompt()
                     .system(systemPrompt)
                     .user(userMessage)
-                    .options(optionsBuilder.build())
+                    .options(optionsBuilder)
                     .call()
                     .content();
         } else {
@@ -167,7 +158,7 @@ public class GeminiProvider implements LlmProvider {
                     + "\n\nIMPORTANT: Respond with valid JSON only. Start with '{', end with '}'. No markdown.";
             return client.prompt()
                     .user(merged)
-                    .options(optionsBuilder.build())
+                    .options(optionsBuilder)
                     .call()
                     .content();
         }

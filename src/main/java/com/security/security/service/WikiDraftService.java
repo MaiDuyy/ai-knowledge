@@ -76,13 +76,29 @@ public class WikiDraftService {
      * Approve a Wiki page draft and merge/commit it to the official WikiPage database & vector store.
      * Incorporates optimistic locking validation to avoid write-conflicts.
      */
-    @Transactional
-    public WikiPageDraft approveDraft(Long draftId, String reviewerId) {
-        return approveDraft(draftId, reviewerId, false);
+    @org.springframework.transaction.annotation.Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
+    public void markDraftConflictNeedsRevision(Long draftId, String errorMsg, String reviewerId) {
+        wikiPageDraftRepository.findById(draftId).ifPresent(d -> {
+            d.setStatus(WikiPageDraftStatus.NEEDS_REVISION);
+            d.setReviewerNote(errorMsg);
+            wikiPageDraftRepository.save(d);
+            natsEventPublisher.publishWikiDraftUpdated(d.getId(), d.getTitle(), d.getSlug(), d.getWorkspaceId(), "NEEDS_REVISION", reviewerId);
+        });
     }
 
+    @Transactional
+    public WikiPageDraft approveDraft(Long draftId, String reviewerId) {
+        return approveDraft(draftId, reviewerId, false, false);
+    }
+
+    @Transactional
     public WikiPageDraft approveDraft(Long draftId, String reviewerId, boolean skipIssueDetection) {
-        log.info("[WikiDraftService] Approving draft ID: {} by {} (skipIssueDetection={})", draftId, reviewerId, skipIssueDetection);
+        return approveDraft(draftId, reviewerId, skipIssueDetection, false);
+    }
+
+    @Transactional
+    public WikiPageDraft approveDraft(Long draftId, String reviewerId, boolean skipIssueDetection, boolean force) {
+        log.info("[WikiDraftService] Approving draft ID: {} by {} (skipIssueDetection={}, force={})", draftId, reviewerId, skipIssueDetection, force);
         
         WikiPageDraft draft = wikiPageDraftRepository.findById(draftId)
                 .orElseThrow(() -> new IllegalArgumentException("Draft not found with ID: " + draftId));
@@ -102,16 +118,29 @@ public class WikiDraftService {
 
             // Optimistic lock check: Compare page current version with the draft base version
             if (draft.getBaseVersion() != null && !targetPage.getVersion().equals(draft.getBaseVersion())) {
-                String errorMsg = String.format(
-                        "Conflict detected! Page '%s' has been modified (version %d) since this draft was compiled (base version %d). Please re-compile/re-merge.",
-                        targetPage.getTitle(), targetPage.getVersion(), draft.getBaseVersion()
-                );
-                log.error("[WikiDraftService] " + errorMsg);
-                draft.setStatus(WikiPageDraftStatus.NEEDS_REVISION);
-                draft.setReviewerNote(errorMsg);
-                wikiPageDraftRepository.save(draft);
-                natsEventPublisher.publishWikiDraftUpdated(draft.getId(), draft.getTitle(), draft.getSlug(), draft.getWorkspaceId(), "NEEDS_REVISION", reviewerId);
-                throw new IllegalStateException(errorMsg);
+                if (force) {
+                    log.warn("[WikiDraftService] Optimistic lock conflict bypassed with force=true. Rebasing draft {} baseVersion from {} to {}",
+                            draftId, draft.getBaseVersion(), targetPage.getVersion());
+                    draft.setBaseVersion(targetPage.getVersion());
+                } else {
+                    String errorMsg = String.format(
+                            "Conflict detected! Page '%s' has been modified (version %d) since this draft was compiled (base version %d). Please re-compile/re-merge.",
+                            targetPage.getTitle(), targetPage.getVersion(), draft.getBaseVersion()
+                    );
+                    log.error("[WikiDraftService] " + errorMsg);
+                    if (self != null) {
+                        try {
+                            self.markDraftConflictNeedsRevision(draftId, errorMsg, reviewerId);
+                        } catch (Exception ex) {
+                            log.warn("[WikiDraftService] Failed to mark draft as NEEDS_REVISION in separate tx: {}", ex.getMessage());
+                        }
+                    } else {
+                        draft.setStatus(WikiPageDraftStatus.NEEDS_REVISION);
+                        draft.setReviewerNote(errorMsg);
+                        wikiPageDraftRepository.save(draft);
+                    }
+                    throw new IllegalStateException(errorMsg);
+                }
             }
 
             String resolvedWorkspaceId = ScopeNormalizer.normalizeWorkspace(draft.getWorkspaceId());
@@ -345,9 +374,10 @@ public class WikiDraftService {
         }
     }
 
-    // gemini-embedding-001 limit: 8192 tokens. At worst-case 2 chars/token (Vietnamese),
-    // 8000 chars ≈ 4000 tokens — safely below the limit even with the title prefix.
-    private static final int EMBED_CHUNK_CHARS = 8000;
+    // gemini-embedding-001 input limit: 2,048 tokens per text (excess is silently truncated by default;
+    // output_dimensionality is configured to 768 in application.properties).
+    // At ~2 chars/token for Vietnamese, 3,200 chars (~1,600 tokens) leaves headroom for the title prefix.
+    private static final int EMBED_CHUNK_CHARS = 3200;
 
     /**
      * Splits wiki page content into embedding-safe Document objects.
@@ -767,6 +797,12 @@ public class WikiDraftService {
         }
         draft.setStatus(WikiPageDraftStatus.PENDING);
         draft.setReviewerNote(null);
+        if (draft.getWikiPageId() != null) {
+            wikiPageRepository.findById(draft.getWikiPageId()).ifPresent(p -> {
+                draft.setBaseVersion(p.getVersion());
+                log.info("[WikiDraftService] Resubmitting revision: rebased draft ID {} baseVersion to {}", draftId, p.getVersion());
+            });
+        }
         String existingNote = draft.getNote() != null ? draft.getNote() : "";
         if (revisionNote != null && !revisionNote.isBlank()) {
             draft.setNote(existingNote.isBlank() ? revisionNote : existingNote + " | " + revisionNote);
