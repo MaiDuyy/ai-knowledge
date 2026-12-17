@@ -3,7 +3,7 @@ FROM maven:3.9.6-eclipse-temurin-21 AS builder
 
 WORKDIR /app
 
-# Copy pom.xml and download dependencies (for caching)
+# Copy pom.xml and download dependencies (for layer caching)
 COPY pom.xml .
 RUN mvn dependency:go-offline -B
 
@@ -34,16 +34,16 @@ COPY --chown=spring:spring --from=builder /app/target/*.jar app.jar
 # Expose the application port
 EXPOSE 8080
 
-# Environment variables with defaults
-ENV DB_HOST=localhost \
-    DB_PORT=5432 \
-    DB_NAME=ott_chat \
-    DB_USER=ott_user \
-    DB_PASSWORD=ott_password \
-    SPRING_PROFILES_ACTIVE=prod
+# Environment defaults matching application.properties
+ENV ACTIVE_PROFILE=docker \
+    POSTGRES_HOST=postgres \
+    POSTGRES_PORT=5432 \
+    POSTGRES_DB=ott_chat \
+    POSTGRES_USER=ott_user \
+    POSTGRES_PASSWORD=ott_password
 
-# Healthcheck
-HEALTHCHECK --interval=30s --timeout=3s --start-period=60s --retries=3 \
-  CMD wget --quiet --tries=1 --spider http://localhost:8080/actuator/health || exit 1
+# Healthcheck against HealthCheckController (/healthz)
+HEALTHCHECK --interval=30s --timeout=5s --start-period=180s --retries=3 \
+  CMD wget --no-verbose --tries=1 --spider http://localhost:8080/healthz || exit 1
 
 ENTRYPOINT ["java", "-jar", "app.jar"]

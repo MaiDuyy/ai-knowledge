@@ -57,3 +57,8 @@ benchmark/
 # scripts/
 # benchmark_results_evaluation.md
 # benchmark_results_mrp_wiki.md
+
+# Docker env secrets
+.env
+.env.docker
+!.env.docker.example
