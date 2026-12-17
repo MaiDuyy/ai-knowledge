@@ -7,6 +7,7 @@ import com.security.security.entity.WikiPage;
 import com.security.security.entity.mongo.MongoWikiPage;
 import com.security.security.repository.WikiLinkRepository;
 import com.security.security.repository.WikiPageRepository;
+import com.security.security.util.WikiSlugResolver;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.jgrapht.Graph;
@@ -63,8 +64,10 @@ public class WikiGraphService {
             graph.addVertex(p.getId());
         }
 
+        WikiSlugResolver.Index slugIndex = WikiSlugResolver.fromPages(pages);
         for (WikiLink link : allLinks) {
-            Long toId = slugToId.get(link.getToSlug());
+            String resolvedSlug = slugIndex.resolveLiveSlug(link.getToSlug());
+            Long toId = resolvedSlug != null ? slugToId.get(resolvedSlug) : null;
             if (toId != null && graph.containsVertex(toId) && !link.getFromPageId().equals(toId)) {
                 try {
                     graph.addEdge(link.getFromPageId(), toId);
@@ -260,9 +263,11 @@ public class WikiGraphService {
             return List.of();
         }
 
+        WikiSlugResolver.Index slugIndex = WikiSlugResolver.fromPages(pages);
         Map<Long, List<Long>> adj = new HashMap<>();
         for (WikiLink link : wikiLinkRepository.findAll()) {
-            Long toId = slugToId.get(link.getToSlug());
+            String resolvedSlug = slugIndex.resolveLiveSlug(link.getToSlug());
+            Long toId = resolvedSlug != null ? slugToId.get(resolvedSlug) : null;
             if (toId != null) {
                 adj.computeIfAbsent(link.getFromPageId(), k -> new ArrayList<>()).add(toId);
             }

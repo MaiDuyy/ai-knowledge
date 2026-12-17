@@ -37,7 +37,7 @@ public class WikiImageController {
     @NoArgsConstructor
     @AllArgsConstructor
     public static class ResolveRequest {
-        private List<UUID> ids = new ArrayList<>();
+        private List<String> ids = new ArrayList<>();
     }
 
     @Data
@@ -125,20 +125,36 @@ public class WikiImageController {
      * Resolves a batch of image UUIDs to direct raw image fetch paths.
      */
     @PostMapping("/resolve")
-    public ResponseEntity<ResolveResponse> resolveWikiImages(@RequestBody ResolveRequest body) {
-        log.info("[WikiImageController] Resolving {} image IDs", body.getIds().size());
-        if (body.getIds() == null || body.getIds().isEmpty()) {
+    public ResponseEntity<ResolveResponse> resolveWikiImages(@RequestBody(required = false) ResolveRequest body) {
+        if (body == null || body.getIds() == null || body.getIds().isEmpty()) {
             return ResponseEntity.ok(new ResolveResponse(new HashMap<>(), new ArrayList<>()));
         }
 
-        List<SourceImage> images = sourceImageRepository.findByIdIn(body.getIds());
+        List<UUID> validIds = new ArrayList<>();
+        for (String rawId : body.getIds()) {
+            if (rawId == null || rawId.isBlank()) {
+                continue;
+            }
+            try {
+                validIds.add(UUID.fromString(rawId.trim()));
+            } catch (IllegalArgumentException ex) {
+                log.debug("[WikiImageController] Skipping invalid image UUID '{}'", rawId);
+            }
+        }
+
+        log.info("[WikiImageController] Resolving {} valid image IDs (requested={})", validIds.size(), body.getIds().size());
+        if (validIds.isEmpty()) {
+            return ResponseEntity.ok(new ResolveResponse(new HashMap<>(), new ArrayList<>()));
+        }
+
+        List<SourceImage> images = sourceImageRepository.findByIdIn(validIds);
         Map<String, String> resolved = new HashMap<>();
         List<String> denied = new ArrayList<>(); // Stub for RBAC access control if needed in the future
 
         for (SourceImage img : images) {
-            // Relative URL that will be proxied beautifully by the API Gateway
-            String relativeUrl = "/api/wiki/images/raw/" + img.getId().toString();
-            resolved.put(img.getId().toString(), relativeUrl);
+            String normalizedId = img.getId().toString().toLowerCase(Locale.ROOT);
+            String relativeUrl = "/api/wiki/images/raw/" + normalizedId;
+            resolved.put(normalizedId, relativeUrl);
         }
 
         return ResponseEntity.ok(new ResolveResponse(resolved, denied));
@@ -151,19 +167,23 @@ public class WikiImageController {
     @GetMapping("/raw/{id}")
     public ResponseEntity<Resource> getRawImage(@PathVariable UUID id) {
         log.info("[WikiImageController] Serving raw image: {}", id);
-        SourceImage img = sourceImageRepository.findById(id)
-                .orElseThrow(() -> new IllegalArgumentException("Image not found: " + id));
+        Optional<SourceImage> imgOpt = sourceImageRepository.findById(id);
+        if (imgOpt.isEmpty()) {
+            log.warn("[WikiImageController] SourceImage record not found in DB for id={}", id);
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).build();
+        }
+        SourceImage img = imgOpt.get();
 
         try {
-            Path imagePath = Paths.get(uploadDir).resolve(img.getMinioKey()).normalize();
-            Resource resource = new UrlResource(imagePath.toUri());
-
-            if (!resource.exists() || !resource.isReadable()) {
-                log.warn("[WikiImageController] Image file not found on disk at: {}", imagePath);
+            Path imagePath = resolveImageFilePath(img);
+            if (imagePath == null) {
+                log.warn("[WikiImageController] Image file not found on disk for id={}, minioKey='{}', uploadDir='{}', cwd='{}'",
+                        id, img.getMinioKey(), uploadDir, Paths.get("").toAbsolutePath());
                 return ResponseEntity.status(HttpStatus.NOT_FOUND).build();
             }
 
-            MediaType mediaType = MediaType.parseMediaType(img.getContentType());
+            Resource resource = new UrlResource(imagePath.toUri());
+            MediaType mediaType = resolveMediaType(img.getContentType(), imagePath);
 
             return ResponseEntity.ok()
                     .contentType(mediaType)
@@ -171,8 +191,64 @@ public class WikiImageController {
                     .body(resource);
 
         } catch (Exception e) {
-            log.error("[WikiImageController] Error reading image file: {}", e.getMessage());
+            log.error("[WikiImageController] Error reading image file for id={}: {}", id, e.getMessage(), e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
         }
+    }
+
+    private Path resolveImageFilePath(SourceImage img) {
+        String rawKey = img.getMinioKey() != null ? img.getMinioKey().trim().replace('\\', '/') : "";
+        while (rawKey.startsWith("/")) {
+            rawKey = rawKey.substring(1);
+        }
+        String keyWithoutUploadsPrefix = rawKey.startsWith("uploads/")
+                ? rawKey.substring("uploads/".length())
+                : rawKey;
+
+        List<Path> baseDirs = List.of(
+                Paths.get(uploadDir).toAbsolutePath().normalize(),
+                Paths.get("source", "ai-knowledge", uploadDir).toAbsolutePath().normalize()
+        );
+
+        for (Path baseDir : baseDirs) {
+            if (!keyWithoutUploadsPrefix.isEmpty()) {
+                Path candidate = baseDir.resolve(keyWithoutUploadsPrefix).normalize();
+                if (candidate.startsWith(baseDir) && Files.isRegularFile(candidate) && Files.isReadable(candidate)) {
+                    return candidate;
+                }
+            }
+            if (!rawKey.isEmpty() && !rawKey.equals(keyWithoutUploadsPrefix)) {
+                Path candidate = baseDir.resolve(rawKey).normalize();
+                if (candidate.startsWith(baseDir) && Files.isRegularFile(candidate) && Files.isReadable(candidate)) {
+                    return candidate;
+                }
+            }
+            // Last-resort lookup by UUID filename under images/
+            Path imagesDir = baseDir.resolve("images");
+            for (String ext : List.of("png", "jpg", "jpeg", "webp", "gif", "svg")) {
+                Path byUuid = imagesDir.resolve(img.getId().toString() + "." + ext).normalize();
+                if (byUuid.startsWith(baseDir) && Files.isRegularFile(byUuid) && Files.isReadable(byUuid)) {
+                    return byUuid;
+                }
+            }
+        }
+        return null;
+    }
+
+    private MediaType resolveMediaType(String storedContentType, Path imagePath) {
+        if (storedContentType != null && !storedContentType.isBlank()) {
+            try {
+                return MediaType.parseMediaType(storedContentType.trim());
+            } catch (Exception ignored) {
+                // Fall through to extension inference
+            }
+        }
+        String fileName = imagePath.getFileName().toString().toLowerCase(Locale.ROOT);
+        if (fileName.endsWith(".png")) return MediaType.IMAGE_PNG;
+        if (fileName.endsWith(".jpg") || fileName.endsWith(".jpeg")) return MediaType.IMAGE_JPEG;
+        if (fileName.endsWith(".gif")) return MediaType.IMAGE_GIF;
+        if (fileName.endsWith(".webp")) return MediaType.parseMediaType("image/webp");
+        if (fileName.endsWith(".svg")) return MediaType.parseMediaType("image/svg+xml");
+        return MediaType.APPLICATION_OCTET_STREAM;
     }
 }

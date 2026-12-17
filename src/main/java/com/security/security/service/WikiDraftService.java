@@ -1,6 +1,7 @@
 package com.security.security.service;
 
 import com.security.security.dto.UserPermissionContext;
+import com.security.security.entity.WikiLink;
 import com.security.security.entity.WikiPage;
 import com.security.security.entity.WikiPageDraft;
 import com.security.security.event.NatsEventPublisher;
@@ -8,19 +9,28 @@ import com.security.security.repository.WikiPageDraftRepository;
 import com.security.security.repository.WikiPageRepository;
 import com.security.security.repository.WikiPageRevisionRepository;
 import com.security.security.entity.WikiPageRevision;
+import com.security.security.util.WikiSlugResolver;
 import jakarta.transaction.Transactional;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.VectorStore;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.data.domain.Page;
@@ -46,6 +56,13 @@ public class WikiDraftService {
     @org.springframework.beans.factory.annotation.Autowired
     @org.springframework.context.annotation.Lazy
     private WikiDraftService self;
+
+    /** Per-page locks serialize concurrent graph link syncs for the same source page. */
+    private final ConcurrentHashMap<Long, ReentrantLock> pageLinkLocks = new ConcurrentHashMap<>();
+
+    /** Single-flight + coalescing state per (workspaceId::departmentId) for async index rebuilds. */
+    private final ConcurrentHashMap<String, AtomicBoolean> indexRebuildRunning = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, AtomicBoolean> indexRebuildDirty = new ConcurrentHashMap<>();
 
     /**
      * Propose a new draft for a Wiki page
@@ -88,17 +105,23 @@ public class WikiDraftService {
 
     @Transactional
     public WikiPageDraft approveDraft(Long draftId, String reviewerId) {
-        return approveDraft(draftId, reviewerId, false, false);
+        return approveDraft(draftId, reviewerId, false, false, false);
     }
 
     @Transactional
     public WikiPageDraft approveDraft(Long draftId, String reviewerId, boolean skipIssueDetection) {
-        return approveDraft(draftId, reviewerId, skipIssueDetection, false);
+        return approveDraft(draftId, reviewerId, skipIssueDetection, false, false);
     }
 
     @Transactional
     public WikiPageDraft approveDraft(Long draftId, String reviewerId, boolean skipIssueDetection, boolean force) {
-        log.info("[WikiDraftService] Approving draft ID: {} by {} (skipIssueDetection={}, force={})", draftId, reviewerId, skipIssueDetection, force);
+        return approveDraft(draftId, reviewerId, skipIssueDetection, force, false);
+    }
+
+    @Transactional
+    public WikiPageDraft approveDraft(Long draftId, String reviewerId, boolean skipIssueDetection, boolean force, boolean deferIndexRebuild) {
+        log.info("[WikiDraftService] Approving draft ID: {} by {} (skipIssueDetection={}, force={}, deferIndexRebuild={})",
+                draftId, reviewerId, skipIssueDetection, force, deferIndexRebuild);
         
         WikiPageDraft draft = wikiPageDraftRepository.findById(draftId)
                 .orElseThrow(() -> new IllegalArgumentException("Draft not found with ID: " + draftId));
@@ -235,11 +258,16 @@ public class WikiDraftService {
             });
         }
 
-        // Refresh knowledge graph wiki links
+        // Refresh knowledge graph wiki links (diff-based, locked per page)
         refreshLinks(targetPage.getId(), targetPage.getSlug(), targetPage.getContent(), targetPage.getWorkspaceId());
 
-        // Rebuild index page intro asynchronously
-        rebuildIndexPage(targetPage.getWorkspaceId(), targetPage.getDepartmentId());
+        // Reconcile any pre-existing dangling links from other pages pointing to aliases of this page
+        repairIncomingDanglingLinks(targetPage);
+
+        // Rebuild index page intro asynchronously unless deferred by a batch caller (e.g. MRP auto-approve)
+        if (!deferIndexRebuild) {
+            rebuildIndexPage(targetPage.getWorkspaceId(), targetPage.getDepartmentId());
+        }
 
         // Update draft status
         draft.setStatus(WikiPageDraftStatus.APPROVED);
@@ -256,73 +284,108 @@ public class WikiDraftService {
     public void rebuildIndexPage(String workspaceId, String departmentId) {
         String normalizedWorkspaceId = ScopeNormalizer.normalizeWorkspace(workspaceId);
         String normalizedDeptId = ScopeNormalizer.normalizeDepartment(departmentId);
+        String scopeKey = normalizedWorkspaceId + "::" + normalizedDeptId;
+
+        AtomicBoolean dirtyFlag = indexRebuildDirty.computeIfAbsent(scopeKey, k -> new AtomicBoolean(false));
+        AtomicBoolean runningFlag = indexRebuildRunning.computeIfAbsent(scopeKey, k -> new AtomicBoolean(false));
+
+        // Coalesce concurrent rebuild requests for the same (workspace, department):
+        // mark dirty and only launch a worker if one is not already active.
+        dirtyFlag.set(true);
+        if (!runningFlag.compareAndSet(false, true)) {
+            log.debug("[WikiDraftService] Coalesced concurrent index rebuild request for scope {}", scopeKey);
+            return;
+        }
 
         log.info("[WikiDraftService] Rebuilding index page for workspace: {}, department: {}", normalizedWorkspaceId, normalizedDeptId);
 
         CompletableFuture.runAsync(() -> {
             try {
-                // Fetch all wiki pages, keep only SOURCE type (original uploaded documents)
-                List<WikiPage> pages = wikiPageRepository.findAccessiblePages(
-                    normalizedWorkspaceId, normalizedDeptId, true, true, List.of(), List.of());
-
-                List<WikiPage> sourcePages = pages.stream()
-                    .filter(p -> !"index".equalsIgnoreCase(p.getSlug()))
-                    .filter(p -> com.security.security.entity.enumeration.WikiPageType.SOURCE.equals(p.getPageType())
-                              || (p.getSlug() != null && p.getSlug().startsWith("source/")))
-                    .sorted(Comparator.comparing(WikiPage::getTitle, String.CASE_INSENSITIVE_ORDER))
-                    .toList();
-
-                if (sourcePages.isEmpty()) {
-                    log.info("[WikiDraftService] No source wiki pages found. Skipping index page rebuild.");
-                    return;
+                while (dirtyFlag.getAndSet(false)) {
+                    executeIndexPageRebuild(normalizedWorkspaceId, normalizedDeptId);
                 }
-
-                // Build index content: static header + [[slug|title]] links to source documents only.
-                // No LLM needed — the index is a document library, not an AI summary.
-                StringBuilder contentBuilder = new StringBuilder();
-                contentBuilder.append("# Thư Viện Tài Liệu\n\n");
-                contentBuilder.append("Danh sách các tài liệu gốc đã được xử lý và lập chỉ mục trong hệ thống tri thức:\n\n");
-                for (WikiPage p : sourcePages) {
-                    contentBuilder.append("- [[")
-                        .append(p.getSlug())
-                        .append("|")
-                        .append(p.getTitle())
-                        .append("]]\n");
+            } finally {
+                runningFlag.set(false);
+                // Re-check dirty flag in case a request landed right before runningFlag was cleared
+                if (dirtyFlag.get() && runningFlag.compareAndSet(false, true)) {
+                    CompletableFuture.runAsync(() -> {
+                        try {
+                            while (dirtyFlag.getAndSet(false)) {
+                                executeIndexPageRebuild(normalizedWorkspaceId, normalizedDeptId);
+                            }
+                        } finally {
+                            runningFlag.set(false);
+                        }
+                    });
                 }
-                String finalContent = contentBuilder.toString();
-
-                // Create or update the "index" page
-                Optional<WikiPage> existingIndexPageOpt = wikiPageRepository.fetchBySlugAndWorkspaceId("index", normalizedWorkspaceId, normalizedDeptId);
-                WikiPage indexPage;
-                if (existingIndexPageOpt.isPresent()) {
-                    indexPage = existingIndexPageOpt.get();
-                    indexPage.setContent(finalContent);
-                    indexPage.setSummary("Danh sách tài liệu gốc trong hệ thống tri thức.");
-                    log.info("[WikiDraftService] Updating existing index page with {} source documents.", sourcePages.size());
-                } else {
-                    indexPage = WikiPage.builder()
-                        .title("Thư Viện Tài Liệu")
-                        .slug("index")
-                        .content(finalContent)
-                        .summary("Danh sách tài liệu gốc trong hệ thống tri thức.")
-                        .workspaceId(normalizedWorkspaceId)
-                        .departmentId(normalizedDeptId)
-                        .allowedRoles("ALL")
-                        .securityClassification(SecurityClassification.INTERNAL)
-                        .pageType(com.security.security.entity.enumeration.WikiPageType.CONCEPT)
-                        .build();
-                    log.info("[WikiDraftService] Creating new index page with {} source documents.", sourcePages.size());
-                }
-
-                WikiPage savedIndex = wikiPageRepository.save(indexPage);
-                revectorizeWikiPageSync(savedIndex, existingIndexPageOpt.isPresent());
-                // refreshLinks parses [[...]] from content → graph edges: index → source pages only
-                refreshLinks(savedIndex.getId(), savedIndex.getSlug(), savedIndex.getContent(), savedIndex.getWorkspaceId());
-                log.info("[WikiDraftService] Successfully rebuilt index page for workspace: {} ({} source docs)", normalizedWorkspaceId, sourcePages.size());
-            } catch (Exception e) {
-                log.error("[WikiDraftService] Error rebuilding index page: {}", e.getMessage(), e);
             }
         });
+    }
+
+    private void executeIndexPageRebuild(String normalizedWorkspaceId, String normalizedDeptId) {
+        try {
+            // Fetch all wiki pages, keep only SOURCE type (original uploaded documents)
+            List<WikiPage> pages = wikiPageRepository.findAccessiblePages(
+                normalizedWorkspaceId, normalizedDeptId, true, true, List.of(), List.of());
+
+            List<WikiPage> sourcePages = pages.stream()
+                .filter(p -> !"index".equalsIgnoreCase(p.getSlug()))
+                .filter(p -> com.security.security.entity.enumeration.WikiPageType.SOURCE.equals(p.getPageType())
+                          || (p.getSlug() != null && p.getSlug().startsWith("source/")))
+                .sorted(Comparator.comparing(WikiPage::getTitle, String.CASE_INSENSITIVE_ORDER))
+                .toList();
+
+            if (sourcePages.isEmpty()) {
+                log.info("[WikiDraftService] No source wiki pages found. Skipping index page rebuild.");
+                return;
+            }
+
+            // Build index content: static header + [[slug|title]] links to source documents only.
+            // No LLM needed — the index is a document library, not an AI summary.
+            StringBuilder contentBuilder = new StringBuilder();
+            contentBuilder.append("# Thư Viện Tài Liệu\n\n");
+            contentBuilder.append("Danh sách các tài liệu gốc đã được xử lý và lập chỉ mục trong hệ thống tri thức:\n\n");
+            for (WikiPage p : sourcePages) {
+                contentBuilder.append("- [[")
+                    .append(p.getSlug())
+                    .append("|")
+                    .append(p.getTitle())
+                    .append("]]\n");
+            }
+            String finalContent = contentBuilder.toString();
+
+            // Create or update the "index" page
+            Optional<WikiPage> existingIndexPageOpt = wikiPageRepository.fetchBySlugAndWorkspaceId("index", normalizedWorkspaceId, normalizedDeptId);
+            WikiPage indexPage;
+            if (existingIndexPageOpt.isPresent()) {
+                indexPage = existingIndexPageOpt.get();
+                indexPage.setContent(finalContent);
+                indexPage.setSummary("Danh sách tài liệu gốc trong hệ thống tri thức.");
+                log.info("[WikiDraftService] Updating existing index page with {} source documents.", sourcePages.size());
+            } else {
+                indexPage = WikiPage.builder()
+                    .title("Thư Viện Tài Liệu")
+                    .slug("index")
+                    .content(finalContent)
+                    .summary("Danh sách tài liệu gốc trong hệ thống tri thức.")
+                    .workspaceId(normalizedWorkspaceId)
+                    .departmentId(normalizedDeptId)
+                    .allowedRoles("ALL")
+                    .securityClassification(SecurityClassification.INTERNAL)
+                    .pageType(com.security.security.entity.enumeration.WikiPageType.CONCEPT)
+                    .build();
+                log.info("[WikiDraftService] Creating new index page with {} source documents.", sourcePages.size());
+            }
+
+            WikiPage savedIndex = wikiPageRepository.save(indexPage);
+            revectorizeWikiPageSync(savedIndex, existingIndexPageOpt.isPresent());
+            // Invoke via Spring proxy so @Transactional is never bypassed by self-invocation
+            WikiDraftService proxy = (self != null) ? self : this;
+            proxy.refreshLinks(savedIndex.getId(), savedIndex.getSlug(), savedIndex.getContent(), savedIndex.getWorkspaceId());
+            log.info("[WikiDraftService] Successfully rebuilt index page for workspace: {} ({} source docs)", normalizedWorkspaceId, sourcePages.size());
+        } catch (Exception e) {
+            log.error("[WikiDraftService] Error rebuilding index page: {}", e.getMessage(), e);
+        }
     }
 
 
@@ -546,87 +609,37 @@ public class WikiDraftService {
         return result;
     }
 
-    @Transactional
     public void refreshLinks(Long fromPageId, String fromSlug, String contentMd, String workspaceId) {
         refreshLinks(fromPageId, fromSlug, contentMd, workspaceId, true);
     }
 
     /**
+     * Synchronizes outgoing graph edges for {@code fromPageId} using a WeKnora-style diff-based
+     * sync guarded by a per-page lock (preserving valid existing links and avoiding delete-all
+     * race conditions). The lock wraps the entire transaction commit lifecycle so concurrent
+     * callers always observe committed rows.
+     *
      * @param includeImplicitMentions when false, only explicit {@code [[wikilink]]} syntax is resolved
      *                                (used by GERBIL benchmark scenarios with controlled manifest content)
      */
-    @Transactional
     public void refreshLinks(Long fromPageId, String fromSlug, String contentMd, String workspaceId,
                              boolean includeImplicitMentions) {
+        if (fromPageId == null) {
+            return;
+        }
+        ReentrantLock lock = pageLinkLocks.computeIfAbsent(fromPageId, k -> new ReentrantLock());
+        lock.lock();
         try {
-            wikiLinkRepository.deleteByFromPageId(fromPageId);
-            wikiLinkRepository.flush(); // Force database deletion immediately to avoid unique key conflicts during re-insert
+            Set<String> uniqueSlugs = computeDesiredTargetSlugs(fromSlug, contentMd, workspaceId, includeImplicitMentions);
 
-            if (contentMd == null || contentMd.isBlank()) return;
-
-            List<String> targets = com.security.security.dto.WikiPageMetadataDto.extractLinks(contentMd);
-
-            String normalizedWorkspaceId = ScopeNormalizer.normalizeWorkspace(workspaceId);
-            List<WikiPage> allPages = new java.util.ArrayList<>();
-            allPages.addAll(wikiPageRepository.findByWorkspaceId(normalizedWorkspaceId));
-            if (!"ALL".equals(normalizedWorkspaceId) && !"GLOBAL".equals(normalizedWorkspaceId)) {
-                allPages.addAll(wikiPageRepository.findByWorkspaceId("ALL"));
-                allPages.addAll(wikiPageRepository.findByWorkspaceId("GLOBAL"));
-            }
-            
-            // Build lookup indexes for O(1) resolution
-            java.util.Map<String, String> slugToSlug = new java.util.HashMap<>();
-            java.util.Map<String, String> titleToSlug = new java.util.HashMap<>();
-            for (WikiPage p : allPages) {
-                if (p.getSlug() != null) slugToSlug.put(p.getSlug().toLowerCase(), p.getSlug());
-                if (p.getTitle() != null) titleToSlug.put(p.getTitle().toLowerCase(), p.getSlug());
-            }
-
-            java.util.Set<String> uniqueSlugs = new java.util.HashSet<>();
-
-            // Pass 1: explicit [[wikilink]] / [[wikilink|display]] syntax
-            for (String target : targets) {
-                String trimmedTarget = target.trim();
-                if (trimmedTarget.isEmpty()) continue;
-                String resolved = resolveWikiTarget(trimmedTarget, slugToSlug, titleToSlug);
-                if (resolved != null && !resolved.isEmpty() && !resolved.equals(fromSlug)) {
-                    uniqueSlugs.add(resolved);
-                }
-            }
-
-            if (includeImplicitMentions) {
-                // Pass 2: implicit title-mention links — catches pages compiled without [[...]] syntax
-                // Strips markdown formatting chars first, then does case-insensitive substring match.
-                String contentForMention = contentMd.toLowerCase()
-                        .replaceAll("[*_`#>\\[\\]|]", " ")
-                        .replaceAll("\\s+", " ");
-                for (java.util.Map.Entry<String, String> entry : titleToSlug.entrySet()) {
-                    String titleKey = entry.getKey();   // already lowercase
-                    String targetSlug = entry.getValue();
-                    // Skip empty/short titles and self-references
-                    if (titleKey.length() < 3 || targetSlug.equals(fromSlug)) continue;
-                    // Match whole-word boundary using Unicode word boundary regex
-                    java.util.regex.Pattern boundaryPattern = java.util.regex.Pattern.compile(
-                            "(?<![\\p{L}\\p{N}_])" + java.util.regex.Pattern.quote(titleKey) + "(?![\\p{L}\\p{N}_])",
-                            java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.UNICODE_CASE
-                    );
-                    if (boundaryPattern.matcher(contentForMention).find()) {
-                        uniqueSlugs.add(targetSlug);
-                    }
-                }
-            }
-
-            List<com.security.security.entity.WikiLink> linksToSave = new java.util.ArrayList<>();
-            for (String tSlug : uniqueSlugs) {
-                linksToSave.add(com.security.security.entity.WikiLink.builder()
-                        .fromPageId(fromPageId)
-                        .toSlug(tSlug)
-                        .build());
-            }
-
-            if (!linksToSave.isEmpty()) {
-                wikiLinkRepository.saveAll(linksToSave);
-                wikiLinkRepository.flush(); // Flush saves immediately to keep the persistence context clean
+            WikiDraftService proxy = (self != null) ? self : this;
+            try {
+                proxy.syncLinksDiffTx(fromPageId, uniqueSlugs);
+            } catch (DataIntegrityViolationException dupEx) {
+                // Retry once in an isolated REQUIRES_NEW transaction in case another replica wrote concurrently
+                log.warn("[WikiDraftService] Concurrent link conflict for page ID {}, retrying diff sync in new tx: {}",
+                        fromPageId, dupEx.getMessage());
+                proxy.syncLinksDiffRetryTx(fromPageId, uniqueSlugs);
             }
 
             if (mongoWikiPageRepository != null && mongoWikiPageRepository.isPresent()) {
@@ -643,7 +656,7 @@ public class WikiDraftService {
                                         .departmentId(ScopeNormalizer.normalizeDepartment(page.getDepartmentId()))
                                         .build());
 
-                        existingMongoPage.setOutboundSlugs(new java.util.ArrayList<>(uniqueSlugs));
+                        existingMongoPage.setOutboundSlugs(new ArrayList<>(uniqueSlugs));
                         existingMongoPage.setContent(page.getContent());
                         existingMongoPage.setTitle(page.getTitle());
                         mongoRepo.save(existingMongoPage);
@@ -657,7 +670,195 @@ public class WikiDraftService {
         } catch (Exception e) {
             log.error("[WikiDraftService] Error refreshing graph links for page ID {}: {}", fromPageId, e.getMessage(), e);
             throw e;
+        } finally {
+            lock.unlock();
         }
+    }
+
+    /**
+     * Diff-based transactional sync for {@code wiki_links}: deletes only obsolete/duplicate rows
+     * and inserts only missing rows, keeping unchanged edges untouched (idempotent, zero wipe risk).
+     */
+    @org.springframework.transaction.annotation.Transactional
+    public void syncLinksDiffTx(Long fromPageId, Set<String> desiredSlugs) {
+        doSyncLinksDiff(fromPageId, desiredSlugs);
+    }
+
+    @org.springframework.transaction.annotation.Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
+    public void syncLinksDiffRetryTx(Long fromPageId, Set<String> desiredSlugs) {
+        doSyncLinksDiff(fromPageId, desiredSlugs);
+    }
+
+    private void doSyncLinksDiff(Long fromPageId, Set<String> desiredSlugs) {
+        List<WikiLink> existingLinks = wikiLinkRepository.findByFromPageId(fromPageId);
+        if (existingLinks == null) {
+            existingLinks = List.of();
+        }
+
+        Set<String> keptSlugs = new HashSet<>();
+        List<WikiLink> toDelete = new ArrayList<>();
+        for (WikiLink link : existingLinks) {
+            String slug = link.getToSlug();
+            if (slug == null || !desiredSlugs.contains(slug) || !keptSlugs.add(slug)) {
+                toDelete.add(link);
+            }
+        }
+
+        List<WikiLink> toInsert = new ArrayList<>();
+        for (String targetSlug : desiredSlugs) {
+            if (!keptSlugs.contains(targetSlug)) {
+                toInsert.add(WikiLink.builder()
+                        .fromPageId(fromPageId)
+                        .toSlug(targetSlug)
+                        .build());
+            }
+        }
+
+        if (!toDelete.isEmpty()) {
+            wikiLinkRepository.deleteAll(toDelete);
+            wikiLinkRepository.flush();
+        }
+        if (!toInsert.isEmpty()) {
+            wikiLinkRepository.saveAll(toInsert);
+            wikiLinkRepository.flush();
+        }
+    }
+
+    /**
+     * When a new or updated page is published, upgrades any pre-existing dangling {@code wiki_links}
+     * rows in other pages that referenced its bare slug, alternate prefix, or title-slugified alias.
+     */
+    @org.springframework.transaction.annotation.Transactional
+    public void repairIncomingDanglingLinks(WikiPage targetPage) {
+        if (targetPage == null || targetPage.getSlug() == null || targetPage.getSlug().isBlank()) {
+            return;
+        }
+        String canonicalSlug = targetPage.getSlug().trim();
+        Set<String> aliases = WikiSlugResolver.candidateDanglingAliases(canonicalSlug, targetPage.getTitle());
+        if (aliases.isEmpty()) {
+            return;
+        }
+
+        List<WikiLink> danglingCandidates = wikiLinkRepository.findByToSlugIn(aliases);
+        if (danglingCandidates == null || danglingCandidates.isEmpty()) {
+            return;
+        }
+
+        Map<Long, List<WikiLink>> bySourcePage = danglingCandidates.stream()
+                .filter(l -> l.getFromPageId() != null && !l.getFromPageId().equals(targetPage.getId()))
+                .collect(Collectors.groupingBy(WikiLink::getFromPageId));
+
+        int repaired = 0;
+        for (Map.Entry<Long, List<WikiLink>> entry : bySourcePage.entrySet()) {
+            Long sourcePageId = entry.getKey();
+            ReentrantLock lock = pageLinkLocks.computeIfAbsent(sourcePageId, k -> new ReentrantLock());
+            lock.lock();
+            try {
+                List<WikiLink> currentLinks = wikiLinkRepository.findByFromPageId(sourcePageId);
+                boolean alreadyLinked = currentLinks != null && currentLinks.stream()
+                        .anyMatch(l -> canonicalSlug.equals(l.getToSlug()));
+
+                List<WikiLink> toDelete = new ArrayList<>();
+                List<WikiLink> toUpdate = new ArrayList<>();
+                for (WikiLink stale : entry.getValue()) {
+                    if (alreadyLinked) {
+                        toDelete.add(stale);
+                    } else {
+                        stale.setToSlug(canonicalSlug);
+                        toUpdate.add(stale);
+                        alreadyLinked = true;
+                        repaired++;
+                    }
+                }
+                if (!toDelete.isEmpty()) {
+                    wikiLinkRepository.deleteAll(toDelete);
+                }
+                if (!toUpdate.isEmpty()) {
+                    wikiLinkRepository.saveAll(toUpdate);
+                }
+                if (!toDelete.isEmpty() || !toUpdate.isEmpty()) {
+                    wikiLinkRepository.flush();
+                }
+            } catch (Exception ex) {
+                log.warn("[WikiDraftService] Non-fatal error repairing incoming dangling links from page {} -> '{}': {}",
+                        sourcePageId, canonicalSlug, ex.getMessage());
+            } finally {
+                lock.unlock();
+            }
+        }
+        if (repaired > 0) {
+            log.info("[WikiDraftService] Repaired {} incoming dangling links pointing to '{}'", repaired, canonicalSlug);
+        }
+    }
+
+    private Set<String> computeDesiredTargetSlugs(String fromSlug, String contentMd, String workspaceId,
+                                                  boolean includeImplicitMentions) {
+        Set<String> uniqueSlugs = new LinkedHashSet<>();
+        if (contentMd == null || contentMd.isBlank()) {
+            return uniqueSlugs;
+        }
+
+        List<String> targets = com.security.security.dto.WikiPageMetadataDto.extractLinks(contentMd);
+
+        String normalizedWorkspaceId = ScopeNormalizer.normalizeWorkspace(workspaceId);
+        List<WikiPage> allPages = loadWorkspaceCandidatePages(normalizedWorkspaceId);
+        WikiSlugResolver.Index slugIndex = WikiSlugResolver.fromPages(allPages);
+
+        // Pass 1: explicit [[wikilink]] / [[wikilink|display]] / [[wikilink\|display]] syntax
+        for (String target : targets) {
+            String resolved = slugIndex.resolveForPersistence(target);
+            if (resolved != null && !resolved.isEmpty() && !resolved.equals(fromSlug)) {
+                uniqueSlugs.add(resolved);
+            }
+        }
+
+        if (includeImplicitMentions) {
+            // Pass 2: implicit title-mention links — catches pages compiled without [[...]] syntax
+            // Strips markdown formatting chars first, then does case-insensitive whole-word match.
+            String contentForMention = contentMd.toLowerCase()
+                    .replaceAll("[*_`#>\\[\\]|]", " ")
+                    .replaceAll("\\s+", " ");
+            for (Map.Entry<String, String> entry : slugIndex.getTitleLowerToCanonical().entrySet()) {
+                String titleKey = entry.getKey();   // already lowercase
+                String targetSlug = entry.getValue();
+                // Skip empty/short titles and self-references
+                if (titleKey.length() < 3 || targetSlug.equals(fromSlug)) continue;
+                // Match whole-word boundary using Unicode word boundary regex
+                java.util.regex.Pattern boundaryPattern = java.util.regex.Pattern.compile(
+                        "(?<![\\p{L}\\p{N}_])" + java.util.regex.Pattern.quote(titleKey) + "(?![\\p{L}\\p{N}_])",
+                        java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.UNICODE_CASE
+                );
+                if (boundaryPattern.matcher(contentForMention).find()) {
+                    uniqueSlugs.add(targetSlug);
+                }
+            }
+        }
+
+        return uniqueSlugs;
+    }
+
+    private List<WikiPage> loadWorkspaceCandidatePages(String normalizedWorkspaceId) {
+        List<WikiPage> allPages = new ArrayList<>();
+        if ("ALL".equals(normalizedWorkspaceId) || "GLOBAL".equals(normalizedWorkspaceId)) {
+            List<WikiPage> accessible = wikiPageRepository.findAccessiblePages(
+                    "ALL", "ALL", true, true, List.of(), List.of());
+            if (accessible != null && !accessible.isEmpty()) {
+                allPages.addAll(accessible);
+            } else {
+                List<WikiPage> allWs = wikiPageRepository.findByWorkspaceId("ALL");
+                if (allWs != null) allPages.addAll(allWs);
+                List<WikiPage> globalWs = wikiPageRepository.findByWorkspaceId("GLOBAL");
+                if (globalWs != null) allPages.addAll(globalWs);
+            }
+        } else {
+            List<WikiPage> wsPages = wikiPageRepository.findByWorkspaceId(normalizedWorkspaceId);
+            if (wsPages != null) allPages.addAll(wsPages);
+            List<WikiPage> allWs = wikiPageRepository.findByWorkspaceId("ALL");
+            if (allWs != null) allPages.addAll(allWs);
+            List<WikiPage> globalWs = wikiPageRepository.findByWorkspaceId("GLOBAL");
+            if (globalWs != null) allPages.addAll(globalWs);
+        }
+        return allPages;
     }
     public Map<String, Object> rebuildAllLinksAndIndex(String workspaceId, String departmentId) {
         String normalizedWorkspaceId = ScopeNormalizer.normalizeWorkspace(workspaceId);
@@ -667,12 +868,24 @@ public class WikiDraftService {
         List<WikiPage> pages = wikiPageRepository.findAccessiblePages(
             normalizedWorkspaceId, normalizedDeptId, true, true, List.of(), List.of());
 
+        WikiSlugResolver.Index slugIndex = WikiSlugResolver.fromPages(pages);
+
         int refreshed = 0;
+        int repairedContentCount = 0;
         int errors = 0;
         WikiDraftService rebuilder = (self != null) ? self : this;
         for (WikiPage page : pages) {
             try {
                 if (page.getContent() != null && !page.getContent().isBlank()) {
+                    // WeKnora RepairContentLinks pass: strip self-links, canonicalize resolvable slugs,
+                    // and clean leaked [Source Context: ...] prompt artifacts before refreshing graph links.
+                    String repairedContent = com.security.security.util.MarkdownLinkUtils.normalizeAndRepairContentLinks(
+                            page.getContent(), page.getSlug(), page.getTitle(), slugIndex);
+                    if (!repairedContent.equals(page.getContent())) {
+                        page.setContent(repairedContent);
+                        wikiPageRepository.save(page);
+                        repairedContentCount++;
+                    }
                     rebuilder.refreshLinks(page.getId(), page.getSlug(), page.getContent(), page.getWorkspaceId());
                     refreshed++;
                 }
@@ -682,11 +895,13 @@ public class WikiDraftService {
             }
         }
 
-        log.info("[WikiDraftService] Refreshed links for {}/{} pages ({} errors). Now rebuilding index page.", refreshed, pages.size(), errors);
+        log.info("[WikiDraftService] Refreshed links for {}/{} pages (repaired content={}, errors={}). Now rebuilding index page.",
+                refreshed, pages.size(), repairedContentCount, errors);
         rebuildIndexPage(normalizedWorkspaceId, normalizedDeptId);
 
         Map<String, Object> result = new HashMap<>();
         result.put("pagesRefreshed", refreshed);
+        result.put("pagesContentRepaired", repairedContentCount);
         result.put("pagesTotal", pages.size());
         result.put("errors", errors);
         result.put("workspaceId", normalizedWorkspaceId);

@@ -20,7 +20,10 @@ public final class MarkdownLinkUtils {
     private static final Pattern IMAGE_TAG_PATTERN = Pattern.compile("!\\[[^\\]]*\\]\\([^\\)]*\\)");
     private static final Pattern MD_LINK_PATTERN = Pattern.compile("\\[[^\\]]+\\]\\([^\\)]+\\)");
     private static final Pattern WIKILINK_PATTERN = Pattern.compile("\\[\\[[^\\]]+\\]\\]");
+    private static final Pattern WIKILINK_CAPTURE_PATTERN = Pattern.compile("\\[\\[([^\\]|]+?)(?:(\\\\?\\|)([^\\]]+))?\\]\\]");
     private static final Pattern URL_PATTERN = Pattern.compile("https?://[^\\s)\\]>]+");
+    // Strips leaked MRP prompt placeholders like "[Source Context: NEW CLAIMS TO MERGE]"
+    private static final Pattern LEAKED_SOURCE_CONTEXT_PATTERN = Pattern.compile("\\s*\\[Source Context:\\s*[^\\]]*\\]");
 
     private MarkdownLinkUtils() {
         // Prevent instantiation
@@ -87,9 +90,27 @@ public final class MarkdownLinkUtils {
      * Titles are matched using Unicode word boundaries and strictly outside forbidden spans.
      */
     public static String injectWikilinks(String markdown, Set<String> candidateTitles, Map<String, String> titleToSlug) {
+        return injectWikilinks(markdown, candidateTitles, titleToSlug, null, null);
+    }
+
+    /**
+     * Safely injects [[wikilink]] syntax into markdown for the first occurrence of each title,
+     * excluding the current page itself (prevents self-links like {@code [[High-Water Mark]]} inside
+     * the High-Water Mark page).
+     */
+    public static String injectWikilinks(
+            String markdown,
+            Set<String> candidateTitles,
+            Map<String, String> titleToSlug,
+            String currentSlug,
+            String currentTitle) {
         if (markdown == null || markdown.isBlank() || candidateTitles == null || candidateTitles.isEmpty()) {
             return markdown != null ? markdown : "";
         }
+
+        String currentSlugLower = currentSlug != null ? currentSlug.trim().toLowerCase(Locale.ROOT) : null;
+        String currentBareSlug = currentSlugLower != null ? WikiSlugResolver.stripTypePrefix(currentSlugLower) : null;
+        String currentTitleLower = currentTitle != null ? currentTitle.trim().toLowerCase(Locale.ROOT) : null;
 
         // Sort titles descending by length to prevent partial matches
         List<String> sortedTitles = new ArrayList<>(candidateTitles);
@@ -100,8 +121,20 @@ public final class MarkdownLinkUtils {
 
         for (String title : sortedTitles) {
             String trimmedTitle = title != null ? title.trim() : "";
-            if (trimmedTitle.length() < 3 || linkedTitles.contains(trimmedTitle.toLowerCase())) {
+            String lowerTitle = trimmedTitle.toLowerCase(Locale.ROOT);
+            if (trimmedTitle.length() < 3 || linkedTitles.contains(lowerTitle)) {
                 continue;
+            }
+            if (currentTitleLower != null && lowerTitle.equals(currentTitleLower)) {
+                continue;
+            }
+            String candidateSlug = titleToSlug != null ? titleToSlug.get(lowerTitle) : null;
+            if (candidateSlug != null && currentSlugLower != null) {
+                String candLower = candidateSlug.trim().toLowerCase(Locale.ROOT);
+                if (candLower.equals(currentSlugLower)
+                        || WikiSlugResolver.stripTypePrefix(candLower).equals(currentBareSlug)) {
+                    continue;
+                }
             }
 
             List<int[]> forbiddenSpans = computeForbiddenSpans(currentMarkdown);
@@ -119,7 +152,7 @@ public final class MarkdownLinkUtils {
 
                 if (!overlapsForbidden(start, end, forbiddenSpans)) {
                     String matchedText = matcher.group();
-                    String targetSlug = titleToSlug != null ? titleToSlug.get(trimmedTitle.toLowerCase()) : null;
+                    String targetSlug = candidateSlug;
 
                     String replacement;
                     if (targetSlug != null && !targetSlug.equalsIgnoreCase(matchedText)) {
@@ -129,13 +162,144 @@ public final class MarkdownLinkUtils {
                     }
 
                     currentMarkdown = currentMarkdown.substring(0, start) + replacement + currentMarkdown.substring(end);
-                    linkedTitles.add(trimmedTitle.toLowerCase());
+                    linkedTitles.add(lowerTitle);
                     break; // Link each title at most once in the entire document
                 }
             }
         }
 
         return currentMarkdown;
+    }
+
+    /**
+     * WeKnora-inspired content link normalizer ({@code RepairContentLinks} + self-link stripping):
+     * <ol>
+     *   <li>Skips fenced code blocks and inline code.</li>
+     *   <li>Unwraps any self-link pointing to {@code currentSlug}/{@code currentTitle} back to plain text.</li>
+     *   <li>Rewrites resolvable links (title, bare slug, mismatched prefix/casing) to canonical
+     *       {@code [[canonical-slug|label]]} via {@link WikiSlugResolver.Index}.</li>
+     *   <li>Preserves unresolved links as-is (safe for future pages &amp; RBAC — frontend hides
+     *       inaccessible targets on display).</li>
+     *   <li>Strips leaked MRP prompt markers such as {@code [Source Context: NEW CLAIMS TO MERGE]}.</li>
+     * </ol>
+     */
+    public static String normalizeAndRepairContentLinks(
+            String markdown,
+            String currentSlug,
+            String currentTitle,
+            WikiSlugResolver.Index slugIndex) {
+        if (markdown == null || markdown.isBlank()) {
+            return markdown != null ? markdown : "";
+        }
+
+        // Compute code-only spans so code examples are never modified
+        List<int[]> codeSpans = new ArrayList<>();
+        addMatches(codeSpans, CODE_FENCE_PATTERN.matcher(markdown));
+        addMatches(codeSpans, INLINE_CODE_PATTERN.matcher(markdown));
+        codeSpans = mergeSpans(codeSpans);
+
+        String currentSlugCanonical = currentSlug != null ? currentSlug.trim() : "";
+        String currentSlugLower = currentSlugCanonical.toLowerCase(Locale.ROOT);
+        String currentBareSlug = WikiSlugResolver.stripTypePrefix(currentSlugLower);
+        String currentTitleLower = currentTitle != null ? currentTitle.trim().toLowerCase(Locale.ROOT) : "";
+        Set<String> selfAliases = new HashSet<>();
+        if (!currentSlugCanonical.isEmpty()) {
+            selfAliases.add(currentSlugLower);
+            if (!currentBareSlug.isEmpty()) {
+                selfAliases.add(currentBareSlug);
+            }
+            for (String alias : WikiSlugResolver.candidateDanglingAliases(currentSlugCanonical, currentTitle)) {
+                selfAliases.add(alias.toLowerCase(Locale.ROOT));
+            }
+        }
+        if (!currentTitleLower.isEmpty()) {
+            selfAliases.add(currentTitleLower);
+            String slugifiedTitle = WikiSlugResolver.slugify(currentTitle);
+            if (!slugifiedTitle.isEmpty()) {
+                selfAliases.add(slugifiedTitle);
+            }
+        }
+
+        Matcher matcher = WIKILINK_CAPTURE_PATTERN.matcher(markdown);
+        StringBuilder out = new StringBuilder(markdown.length());
+        int lastEnd = 0;
+
+        while (matcher.find()) {
+            if (overlapsForbidden(matcher.start(), matcher.end(), codeSpans)) {
+                continue;
+            }
+            out.append(markdown, lastEnd, matcher.start());
+
+            String rawTarget = WikiSlugResolver.cleanRawTarget(matcher.group(1));
+            String pipeSep = matcher.group(2); // "|" or "\|" or null
+            String rawLabel = matcher.group(3) != null ? matcher.group(3).trim() : null;
+            String displayText = (rawLabel != null && !rawLabel.isEmpty()) ? rawLabel : rawTarget;
+
+            if (rawTarget.isEmpty()) {
+                out.append(matcher.group(0));
+                lastEnd = matcher.end();
+                continue;
+            }
+
+            String targetLower = rawTarget.toLowerCase(Locale.ROOT);
+            String targetSlugified = WikiSlugResolver.slugify(rawTarget);
+            String targetBare = WikiSlugResolver.stripTypePrefix(targetLower);
+            String resolved = slugIndex != null ? slugIndex.resolveLiveSlug(rawTarget) : null;
+
+            boolean isSelfLink = (!currentSlugLower.isEmpty() && (
+                    selfAliases.contains(targetLower)
+                            || (!targetSlugified.isEmpty() && selfAliases.contains(targetSlugified))
+                            || (!targetBare.isEmpty() && selfAliases.contains(targetBare))
+                            || (resolved != null && resolved.equalsIgnoreCase(currentSlugCanonical))
+            ));
+
+            if (isSelfLink) {
+                // Unwrap self-link to clean plain text
+                out.append(displayText);
+            } else if (resolved != null) {
+                // Canonicalize to [[canonical-slug|displayText]] (preserving escaped pipe inside tables)
+                String sep = (pipeSep != null && pipeSep.startsWith("\\")) ? "\\|" : "|";
+                if (resolved.equalsIgnoreCase(displayText)) {
+                    out.append("[[").append(resolved).append("]]");
+                } else {
+                    out.append("[[").append(resolved).append(sep).append(displayText).append("]]");
+                }
+            } else {
+                // Keep unresolved link intact (WeKnora #5172 / RBAC safe)
+                out.append(matcher.group(0));
+            }
+
+            lastEnd = matcher.end();
+        }
+        out.append(markdown, lastEnd, markdown.length());
+
+        // Remove leaked MRP prompt markers outside code blocks
+        String result = out.toString();
+        result = stripLeakedSourceContextOutsideCode(result);
+        return result;
+    }
+
+    private static String stripLeakedSourceContextOutsideCode(String markdown) {
+        if (!markdown.contains("[Source Context:")) {
+            return markdown;
+        }
+        List<int[]> codeSpans = new ArrayList<>();
+        addMatches(codeSpans, CODE_FENCE_PATTERN.matcher(markdown));
+        addMatches(codeSpans, INLINE_CODE_PATTERN.matcher(markdown));
+        codeSpans = mergeSpans(codeSpans);
+
+        Matcher m = LEAKED_SOURCE_CONTEXT_PATTERN.matcher(markdown);
+        StringBuilder sb = new StringBuilder(markdown.length());
+        int lastEnd = 0;
+        while (m.find()) {
+            if (overlapsForbidden(m.start(), m.end(), codeSpans)) {
+                continue;
+            }
+            sb.append(markdown, lastEnd, m.start());
+            lastEnd = m.end();
+        }
+        sb.append(markdown, lastEnd, markdown.length());
+        return sb.toString();
     }
 }
 

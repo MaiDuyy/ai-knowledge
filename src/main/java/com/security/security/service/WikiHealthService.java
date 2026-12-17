@@ -6,6 +6,7 @@ import com.security.security.entity.WikiPage;
 import com.security.security.entity.enumeration.WikiPageType;
 import com.security.security.repository.WikiLinkRepository;
 import com.security.security.repository.WikiPageRepository;
+import com.security.security.util.WikiSlugResolver;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -53,8 +54,10 @@ public class WikiHealthService {
         Set<Long> hasIncoming = new HashSet<>();
         List<WikiHealthDto.BrokenLink> brokenLinks = new ArrayList<>();
 
+        WikiSlugResolver.Index slugIndex = WikiSlugResolver.fromPages(pages);
         for (WikiLink link : allLinks) {
-            WikiPage targetPage = slugToPage.get(link.getToSlug());
+            String resolvedSlug = slugIndex.resolveLiveSlug(link.getToSlug());
+            WikiPage targetPage = resolvedSlug != null ? slugToPage.get(resolvedSlug) : null;
             if (targetPage != null) {
                 hasIncoming.add(targetPage.getId());
             } else {

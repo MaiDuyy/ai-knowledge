@@ -10,6 +10,8 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.util.List;
 
@@ -41,79 +43,99 @@ public class PostProcessingCoordinator {
     /**
      * Kick off all post-processing subtasks after chunking.
      * Sets document to FINALIZING stage with pendingSubtasks counter.
+     * Dispatches virtual threads ONLY after the enclosing transaction commits so async
+     * subtasks never read stale pre-ingest snapshots or clobber markdownContent/chunkCount.
      */
     @Transactional
     public void startPostProcessing(Document document, String markdownContent, List<SemanticMarkdownChunker.ChunkResult> chunkResults) {
-        log.info("[PostProcess] Starting post-processing for document id={}", document.getId());
+        final Long docId = document.getId();
+        final String workspaceId = document.getWorkspaceId();
+        final String userId = document.getUserId();
+
+        log.info("[PostProcess] Starting post-processing for document id={}", docId);
 
         document.setPendingSubtasks(TOTAL_SUBTASKS);
         document.setProcessingStage("FINALIZING");
         documentRepository.save(document);
 
-        // 1. Summary generation
-        Thread.startVirtualThread(() -> {
-            try {
-                log.info("[PostProcess] Subtask SUMMARY started for doc={}", document.getId());
-                String summary = embeddingService.generateDocumentSummary(markdownContent);
-                if (summary != null && !summary.isBlank()) {
-                    updateSummary(document.getId(), summary);
+        Runnable dispatchSubtasks = () -> {
+            // 1. Summary generation
+            Thread.startVirtualThread(() -> {
+                try {
+                    log.info("[PostProcess] Subtask SUMMARY started for doc={}", docId);
+                    String summary = embeddingService.generateDocumentSummary(markdownContent);
+                    if (summary != null && !summary.isBlank()) {
+                        updateSummary(docId, summary);
+                    }
+                } catch (Exception e) {
+                    log.error("[PostProcess] SUMMARY failed for doc={}: {}", docId, e.getMessage());
+                } finally {
+                    decrementAndCheckCompletion(docId);
                 }
-            } catch (Exception e) {
-                log.error("[PostProcess] SUMMARY failed for doc={}: {}", document.getId(), e.getMessage());
-            } finally {
-                decrementAndCheckCompletion(document.getId());
-            }
-        });
+            });
 
-        // 2. Synthetic Q&A generation (sync variant — blocks until all Q&A is indexed)
-        Thread.startVirtualThread(() -> {
-            try {
-                log.info("[PostProcess] Subtask QA started for doc={}", document.getId());
-                List<Embedding> childEmbeddings = embeddingService.getChildEmbeddings(document.getId());
-                embeddingService.generateAndIndexQuestionsSync(document, childEmbeddings);
-            } catch (Exception e) {
-                log.error("[PostProcess] QA failed for doc={}: {}", document.getId(), e.getMessage());
-            } finally {
-                decrementAndCheckCompletion(document.getId());
-            }
-        });
+            // 2. Synthetic Q&A generation (sync variant — blocks until all Q&A is indexed)
+            Thread.startVirtualThread(() -> {
+                try {
+                    log.info("[PostProcess] Subtask QA started for doc={}", docId);
+                    List<Embedding> childEmbeddings = embeddingService.getChildEmbeddings(docId);
+                    embeddingService.generateAndIndexQuestionsSync(document, childEmbeddings);
+                } catch (Exception e) {
+                    log.error("[PostProcess] QA failed for doc={}: {}", docId, e.getMessage());
+                } finally {
+                    decrementAndCheckCompletion(docId);
+                }
+            });
 
-        // 3. Wiki compilation (debounced batch)
-        Thread.startVirtualThread(() -> {
-            try {
-                log.info("[PostProcess] Subtask WIKI queued for doc={}", document.getId());
-                debouncedWikiTrigger.enqueue(document.getId(), document.getWorkspaceId(), document.getUserId());
-            } catch (Exception e) {
-                log.error("[PostProcess] WIKI trigger failed for doc={}: {}", document.getId(), e.getMessage());
-                decrementAndCheckCompletion(document.getId());
-            }
-        });
+            // 3. Wiki compilation (debounced batch)
+            Thread.startVirtualThread(() -> {
+                try {
+                    log.info("[PostProcess] Subtask WIKI queued for doc={}", docId);
+                    debouncedWikiTrigger.enqueue(docId, workspaceId, userId);
+                } catch (Exception e) {
+                    log.error("[PostProcess] WIKI trigger failed for doc={}: {}", docId, e.getMessage());
+                    decrementAndCheckCompletion(docId);
+                }
+            });
+        };
+
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    dispatchSubtasks.run();
+                }
+            });
+        } else {
+            dispatchSubtasks.run();
+        }
     }
 
+    /**
+     * Column-scoped atomic summary update so async post-processing can never overwrite
+     * markdownContent, chunkCount, or other columns modified during ingestion.
+     */
     @Transactional
     void updateSummary(Long documentId, String summary) {
-        documentRepository.findById(documentId).ifPresent(doc -> {
-            doc.setSummary(summary);
-            documentRepository.save(doc);
-        });
+        documentRepository.updateSummaryById(documentId, summary);
     }
 
+    /**
+     * Atomically decrements pendingSubtasks and transitions status to COMPLETED without
+     * issuing a full-row JPA entity save.
+     */
     @Transactional
     public void decrementAndCheckCompletion(Long documentId) {
         documentRepository.decrementPendingSubtasks(documentId);
 
-        documentRepository.findById(documentId).ifPresent(doc -> {
-            int remaining = doc.getPendingSubtasks() != null ? doc.getPendingSubtasks() : 0;
-
-            if (remaining <= 0) {
-                doc.setProcessingStage("COMPLETED");
-                doc.setStatus(DocStatus.COMPLETED);
-                documentRepository.save(doc);
+        int transitioned = documentRepository.markCompletedIfNoPendingSubtasks(documentId);
+        if (transitioned > 0) {
+            documentRepository.findById(documentId).ifPresent(doc -> {
                 natsEventPublisher.publishDocumentStatus(doc.getId(), doc.getUserId(), doc.getWorkspaceId(), "COMPLETED");
                 log.info("[PostProcess] All subtasks completed for doc={}. Status → COMPLETED", documentId);
-            } else {
-                log.debug("[PostProcess] doc={} has {} subtasks remaining", documentId, remaining);
-            }
-        });
+            });
+        } else {
+            log.debug("[PostProcess] doc={} still has pending subtasks or is already COMPLETED", documentId);
+        }
     }
 }

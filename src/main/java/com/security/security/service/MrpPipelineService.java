@@ -879,7 +879,8 @@ public class MrpPipelineService {
             if (runAutoApproveDrafts) {
                 for (WikiPageDraft d : createdDrafts) {
                     try {
-                        wikiDraftService.approveDraft(d.getId(), "SYSTEM", true);
+                        // Defer index rebuild until batch completes — rebuildAllLinksAndIndex runs right below
+                        wikiDraftService.approveDraft(d.getId(), "SYSTEM", true, false, true);
                         log.info("[MRP Pipeline] [Refine Phase] Auto-approved Draft ID: {}", d.getId());
                     } catch (Exception e) {
                         log.error("[MRP Pipeline] [Refine Phase] Lỗi tự động duyệt Draft ID {}: {}", d.getId(), e.getMessage());
@@ -985,6 +986,20 @@ public class MrpPipelineService {
             }
         }
 
+        // Exclude the current page's own title/slug from wikilink candidates to prevent self-links
+        String selfTitleLower = title != null ? title.trim().toLowerCase(Locale.ROOT) : "";
+        String selfSlugLower = slug != null ? slug.trim().toLowerCase(Locale.ROOT) : "";
+        Set<String> filteredAvailableTitles = allAvailableTitles.stream()
+                .filter(t -> t != null && !t.trim().toLowerCase(Locale.ROOT).equals(selfTitleLower))
+                .filter(t -> {
+                    String mappedSlug = titleToSlug != null ? titleToSlug.get(t.trim().toLowerCase(Locale.ROOT)) : null;
+                    return mappedSlug == null || !mappedSlug.trim().toLowerCase(Locale.ROOT).equals(selfSlugLower);
+                })
+                .collect(Collectors.toCollection(LinkedHashSet::new));
+        String filteredTitlesList = filteredAvailableTitles.stream()
+                .map(t -> "\"" + t + "\"")
+                .collect(Collectors.joining(", "));
+
         if ("source".equals(normalizedPageType)) {
             String rawMarkdown = (doc != null && doc.getMarkdownContent() != null)
                     ? doc.getMarkdownContent() : "";
@@ -1016,7 +1031,7 @@ public class MrpPipelineService {
                 3. Use proper heading hierarchy (## for sections, ### for subsections).
                 4. At the end, include a "## Key Takeaways" section with bullet points.
                 5. Output ONLY the completed markdown content.
-                """, availableTitlesList, title);
+                """, filteredTitlesList, title);
 
             log.info("[MRP Pipeline] [Refine Phase] SOURCE page '{}': compiling structured summary via LLM", title);
             generatedContent = provider.streamChat(sourceSystemPrompt, rawMarkdown, null, "mrp-source-" + slug)
@@ -1041,8 +1056,8 @@ public class MrpPipelineService {
                 CRITICAL GROUNDEDNESS & CITATION DIRECTIVES:
                 - You are strictly prohibited from generating any information, claims, assertions, details, metrics, or instructions that are not explicitly present in the "NEW CLAIMS TO MERGE" (check the "[Source Context: ...]" sections).
                 - Do NOT add external assumptions, background knowledge, or explanations outside what is explicitly provided.
-                - **Preserve Citations**: When merging new information with existing content, you MUST strictly preserve all existing inline chunk citations (e.g., [c003] or [Source Context: ...]).
-                - **Mandatory Tracing**: Any newly added factual claim, entity, or numerical data MUST be followed by its inline citation to the appropriate source chunk (e.g., [Source Context: ...]).
+                - **Preserve Citations**: When merging new information with existing content, preserve valid inline chunk citations (e.g., [c003]). NEVER write literal prompt labels such as "[Source Context: NEW CLAIMS TO MERGE]".
+                - **Mandatory Tracing**: Cite source chunks using concise chunk tags if provided (e.g., [c003]); do NOT invent placeholder "[Source Context: ...]" labels.
                 - **Close to Source Wording**: Stay close to the source wording. Reuse the source's own sentences; you may lightly reorder, deduplicate, and join related sentences, but do NOT rephrase for style, do NOT expand short statements into longer ones, and do NOT invent transitional sentences.
                 - **Do NOT Over-Structure**: Only introduce a section heading (##, ###) if the source itself uses that heading OR the page already has one from existing content. Avoid inventing a hierarchy of empty subsections.
                 - **Do NOT add rhetorical filler**: Phrases like "nhằm mục đích...", "cam kết mang lại...", "có ý nghĩa quan trọng", "nhằm giúp...", "designed to...", "aims to provide..." MUST NOT appear unless they are literally present in the source chunks.
@@ -1069,7 +1084,7 @@ public class MrpPipelineService {
                 2. Maintain the structured, professional markdown style (titles, tables, bold text).
                 3. DO NOT delete, truncate, or lose any valuable context or sections from the original article.
                 4. Output ONLY the completed, fully updated markdown content.
-                """, title, title, availableTitlesList);
+                """, title, title, filteredTitlesList);
 
             String imageSection = "";
             List<String> imageMarkers = collectRelevantImageMarkers(keyClaims, fullText, normalizedPageType);
@@ -1145,7 +1160,7 @@ public class MrpPipelineService {
                 - You are strictly prohibited from generating, expanding, or assuming any information, claims, assertions, metrics, details, or instructions that are not explicitly mentioned in the "Key Claims" (check the "[Source Context: ...]" sections).
                 - Every single fact, number, and name MUST be directly grounded in the source context provided.
                 - Do NOT extrapolate. If the context is very brief, write a very short, concise, but accurate wiki entry rather than adding hallucinated details or external knowledge.
-                - **Mandatory Tracing**: Any factual claim, entity, or numerical data MUST be followed by its inline citation to the appropriate source chunk (e.g. [Source Context: ...]).
+                - **Mandatory Tracing**: Cite source chunks using concise chunk tags if provided (e.g. [c003]); NEVER write literal prompt labels like "[Source Context: ...]".
                 - **Close to Source Wording**: Stay close to the source wording. Reuse the source's own sentences; you may lightly reorder, deduplicate, and join related sentences, but do NOT rephrase for style, do NOT expand short statements into longer ones, and do NOT invent transitional sentences.
                 - **Do NOT Over-Structure**: Only introduce a section heading (##, ###) if the source itself uses that heading. For flat source text, a single "# %s" heading plus 1-2 short paragraphs and a flat list of facts is preferred over inventing a hierarchy of empty subsections.
                 - **Do NOT add rhetorical filler**: Phrases like "nhằm mục đích...", "cam kết mang lại...", "có ý nghĩa quan trọng", "nhằm giúp...", "designed to...", "aims to provide..." MUST NOT appear unless they are literally present in the source chunks.
@@ -1169,7 +1184,7 @@ public class MrpPipelineService {
                 3. Thoroughly structure the key claims/facts into clean markdown paragraphs or lists, citing the details.
                 4. Use markdown formatting like bold text, lists, and tables where suitable to maximize readability.
                 5. Output ONLY the raw markdown content.
-                """, title, title, availableTitlesList);
+                """, title, title, filteredTitlesList);
 
             String imageSection = "";
             List<String> imageMarkers = collectRelevantImageMarkers(keyClaims, fullText, normalizedPageType);
@@ -1205,10 +1220,22 @@ public class MrpPipelineService {
         // Unmask image UUID handles and strip hallucinated handles
         String unmaskedContent = imageCodec.unmaskAndStripHallucinated(generatedContent != null ? generatedContent : "");
 
-        // Task 6: Kích hoạt injectWikilinks với forbidden spans & Unicode word boundaries
-        String linkedContent = MarkdownLinkUtils.injectWikilinks(unmaskedContent, allAvailableTitles, titleToSlug);
+        // Task 6: Kích hoạt injectWikilinks với forbidden spans & Unicode word boundaries (excluding self)
+        String linkedContent = MarkdownLinkUtils.injectWikilinks(
+                unmaskedContent, filteredAvailableTitles, titleToSlug, slug, title);
 
-        final String finalContent = linkedContent;
+        // WeKnora-style post-pass: canonicalize [[Title]]/[[bare-slug]] -> [[canonical-slug|label]],
+        // strip self-links, and clean any leaked [Source Context: ...] prompt artifacts
+        com.security.security.util.WikiSlugResolver.Index planSlugIndex = new com.security.security.util.WikiSlugResolver.Index();
+        if (titleToSlug != null) {
+            for (Map.Entry<String, String> entry : titleToSlug.entrySet()) {
+                planSlugIndex.register(entry.getValue(), entry.getKey());
+            }
+        }
+        String normalizedContent = MarkdownLinkUtils.normalizeAndRepairContentLinks(
+                linkedContent, slug, title, planSlugIndex);
+
+        final String finalContent = normalizedContent;
         final Integer finalBaseVersion = baseVersion;
         final String finalTags = tagsString;
         final String finalPageType = normalizedPageType;
@@ -1359,7 +1386,16 @@ public class MrpPipelineService {
                     .map(ri -> "> [!warning] **Cần review — Mâu thuẫn phát hiện bởi MRP:**\n> " + ri)
                     .collect(Collectors.joining("\n\n"));
 
-            draft.setContent(callout + "\n\n" + draft.getContent());
+            com.security.security.util.WikiSlugResolver.Index draftSlugIndex = new com.security.security.util.WikiSlugResolver.Index();
+            for (WikiPageDraft d : drafts) {
+                draftSlugIndex.register(d.getSlug(), d.getTitle());
+            }
+            String mergedWithCallout = MarkdownLinkUtils.normalizeAndRepairContentLinks(
+                    callout + "\n\n" + draft.getContent(),
+                    draft.getSlug(),
+                    draft.getTitle(),
+                    draftSlugIndex);
+            draft.setContent(mergedWithCallout);
             wikiPageDraftRepository.save(draft);
             log.info("[MRP Verify] Prepended {} conflict callout(s) to draft '{}'", reviewItems.size(), slug);
         }

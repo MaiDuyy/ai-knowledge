@@ -31,6 +31,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.zip.ZipEntry;
@@ -329,7 +330,11 @@ public class ImageProcessingService {
                 Files.createDirectories(imagesDir);
             }
 
-            // Purge old source images first
+            // Purge old source images (DB rows + disk files) before regenerating preview set
+            List<SourceImage> oldPreviewImages = sourceImageRepository.findBySourceId(document.getId());
+            for (SourceImage oldImg : oldPreviewImages) {
+                deleteImageFileQuietly(oldImg);
+            }
             sourceImageRepository.deleteBySourceId(document.getId());
 
             List<ProcessedImageResult> results = new ArrayList<>();
@@ -400,6 +405,16 @@ public class ImageProcessingService {
                 Files.createDirectories(imagesDir);
             }
 
+            // Load existing preview/prior images so ingest reuses their UUIDs & files in-place
+            List<SourceImage> existingImages = sourceImageRepository.findBySourceId(document.getId());
+            Map<Integer, SourceImage> existingByIndex = new HashMap<>();
+            for (SourceImage img : existingImages) {
+                if (img.getImageIndex() != null) {
+                    existingByIndex.putIfAbsent(img.getImageIndex(), img);
+                }
+            }
+            Set<UUID> retainedIds = ConcurrentHashMap.newKeySet();
+
             // ── Phase 1: Fingerprint images to detect repeated header/footer images ──
             Set<String> headerFooterFingerprints = detectRepeatedImageFingerprints(extractedImages);
             log.info("[ImageProcessingService] Detected {} repeated header/footer image fingerprints", headerFooterFingerprints.size());
@@ -433,7 +448,7 @@ public class ImageProcessingService {
                             }
                             double aspect = (double) w / h;
                             if (aspect > 4.0 || aspect < 0.25) {
-                                log.info("[ImageProcessingService] Skipping banner/line index={} (w={}, h={}, aspect={:.1f})", index, w, h, aspect);
+                                log.info("[ImageProcessingService] Skipping banner/line index={} (w={}, h={}, aspect={})", index, w, h, String.format("%.1f", aspect));
                                 return;
                             }
                         }
@@ -451,25 +466,47 @@ public class ImageProcessingService {
                             return;
                         }
 
-                        UUID imgId = UUID.randomUUID();
-                        String imgFilename = imgId.toString() + "." + extImg.getExtension();
-                        Path targetPath = imagesDir.resolve(imgFilename);
-
-                        int pageNum = extImg.getPageNumber() > 0 ? extImg.getPageNumber() : 1;
+                        int pageNum = extImg.getPageNumber() != null && extImg.getPageNumber() > 0 ? extImg.getPageNumber() : 1;
                         String caption = String.format("Image %d (page %d)", index + 1, pageNum);
 
-                        Files.write(targetPath, extImg.getBytes());
+                        // Reuse matching preview SourceImage UUID & disk file when available so Preview->Ingest UUIDs stay stable
+                        SourceImage matchedExisting = matchExistingImage(existingByIndex, existingImages, extImg, retainedIds);
+                        SourceImage sourceImg;
+                        if (matchedExisting != null) {
+                            UUID reusedId = matchedExisting.getId();
+                            String minioKey = matchedExisting.getMinioKey();
+                            if (minioKey == null || minioKey.isBlank()) {
+                                minioKey = "images/" + reusedId + "." + extImg.getExtension();
+                            }
+                            Path existingFilePath = Paths.get(uploadDir).resolve(minioKey).normalize();
+                            if (!Files.exists(existingFilePath)) {
+                                Files.write(existingFilePath, extImg.getBytes());
+                            }
+                            matchedExisting.setSource(document);
+                            matchedExisting.setMinioKey(minioKey);
+                            matchedExisting.setPageNumber(extImg.getPageNumber());
+                            matchedExisting.setImageIndex(extImg.getImageIndex());
+                            matchedExisting.setCaption(caption);
+                            matchedExisting.setContentType(extImg.getContentType());
+                            matchedExisting.setSizeBytes(extImg.getBytes().length);
+                            sourceImg = matchedExisting;
+                        } else {
+                            UUID imgId = UUID.randomUUID();
+                            String imgFilename = imgId.toString() + "." + extImg.getExtension();
+                            Path targetPath = imagesDir.resolve(imgFilename);
+                            Files.write(targetPath, extImg.getBytes());
 
-                        SourceImage sourceImg = SourceImage.builder()
-                                .id(imgId)
-                                .source(document)
-                                .minioKey("images/" + imgFilename)
-                                .pageNumber(extImg.getPageNumber())
-                                .imageIndex(extImg.getImageIndex())
-                                .caption(caption)
-                                .contentType(extImg.getContentType())
-                                .sizeBytes(extImg.getBytes().length)
-                                .build();
+                            sourceImg = SourceImage.builder()
+                                    .id(imgId)
+                                    .source(document)
+                                    .minioKey("images/" + imgFilename)
+                                    .pageNumber(extImg.getPageNumber())
+                                    .imageIndex(extImg.getImageIndex())
+                                    .caption(caption)
+                                    .contentType(extImg.getContentType())
+                                    .sizeBytes(extImg.getBytes().length)
+                                    .build();
+                        }
 
                         ProcessedImageResult result = new ProcessedImageResult();
                         result.setIndex(index);
@@ -486,10 +523,24 @@ public class ImageProcessingService {
             CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
             imageExecutor.shutdown();
 
-            try {
-                sourceImageRepository.deleteBySourceId(document.getId());
-            } catch (Exception e) {
-                log.warn("[ImageProcessingService] Failed to delete old source images for docId={}: {}", document.getId(), e.getMessage());
+            // Delete ONLY obsolete preview images (e.g. filtered-out icons/headers/footers) from DB & disk
+            List<SourceImage> obsoleteImages = existingImages.stream()
+                    .filter(img -> img.getId() != null && !retainedIds.contains(img.getId()))
+                    .toList();
+            if (!obsoleteImages.isEmpty()) {
+                for (SourceImage obsolete : obsoleteImages) {
+                    deleteImageFileQuietly(obsolete);
+                }
+                try {
+                    sourceImageRepository.deleteAllById(obsoleteImages.stream().map(SourceImage::getId).toList());
+                    log.info("[ImageProcessingService] Removed {} obsolete preview images for docId={} (retained={})",
+                            obsoleteImages.size(), document.getId(), retainedIds.size());
+                } catch (Exception e) {
+                    log.warn("[ImageProcessingService] Failed to delete obsolete source images for docId={}: {}", document.getId(), e.getMessage());
+                }
+            } else if (!retainedIds.isEmpty()) {
+                log.info("[ImageProcessingService] Reused all {} existing preview image UUIDs for docId={}",
+                        retainedIds.size(), document.getId());
             }
 
             List<ProcessedImageResult> sortedResults = Arrays.asList(resultsArray);
@@ -509,6 +560,56 @@ public class ImageProcessingService {
             log.error("[ImageProcessingService] Failed to process ingest images for docId={}: {}", document.getId(), e.getMessage(), e);
         }
         return markdown;
+    }
+
+    /**
+     * Match an extracted image against existing preview/prior SourceImage records for the same document
+     * so Preview → Ingest preserves stable UUIDs and avoids orphaning disk files.
+     */
+    private SourceImage matchExistingImage(
+            Map<Integer, SourceImage> existingByIndex,
+            List<SourceImage> existingImages,
+            ExtractedImage extImg,
+            Set<UUID> retainedIds) {
+        if (existingImages == null || existingImages.isEmpty()) {
+            return null;
+        }
+        int expectedSize = extImg.getBytes() != null ? extImg.getBytes().length : -1;
+
+        // 1. Exact match by imageIndex + byte size
+        SourceImage byIndex = existingByIndex.get(extImg.getImageIndex());
+        if (byIndex != null
+                && byIndex.getId() != null
+                && Objects.equals(byIndex.getSizeBytes(), expectedSize)
+                && retainedIds.add(byIndex.getId())) {
+            return byIndex;
+        }
+
+        // 2. Fallback match by pageNumber + byte size
+        for (SourceImage candidate : existingImages) {
+            if (candidate.getId() == null) continue;
+            if (Objects.equals(candidate.getPageNumber(), extImg.getPageNumber())
+                    && Objects.equals(candidate.getSizeBytes(), expectedSize)
+                    && retainedIds.add(candidate.getId())) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private void deleteImageFileQuietly(SourceImage img) {
+        if (img == null || img.getMinioKey() == null || img.getMinioKey().isBlank()) {
+            return;
+        }
+        try {
+            Path baseDir = Paths.get(uploadDir).toAbsolutePath().normalize();
+            Path target = baseDir.resolve(img.getMinioKey()).normalize();
+            if (target.startsWith(baseDir)) {
+                Files.deleteIfExists(target);
+            }
+        } catch (Exception e) {
+            log.debug("[ImageProcessingService] Failed to remove obsolete image file {}: {}", img.getMinioKey(), e.getMessage());
+        }
     }
 
     /**
@@ -775,8 +876,33 @@ public class ImageProcessingService {
             }
         }
 
-        // Stage 1: Caption/AltText Match (for old-format tags without image://N)
+        // Stage 0.5: Direct UUID match for existing preview image://<uuid> tags
+        Map<String, Integer> uuidToResIdx = new HashMap<>();
+        for (int i = 0; i < pageResults.size(); i++) {
+            ProcessedImageResult r = pageResults.get(i);
+            if (!r.isSkipped() && r.getSourceImage() != null && r.getSourceImage().getId() != null) {
+                uuidToResIdx.put(r.getSourceImage().getId().toString().toLowerCase(Locale.ROOT), i);
+            }
+        }
+        java.util.regex.Pattern uuidUrlPattern = java.util.regex.Pattern.compile(
+                "^image://([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$");
         for (int tIdx = 0; tIdx < tags.size(); tIdx++) {
+            if (tagMatched[tIdx]) continue;
+            MarkdownImageTag tag = tags.get(tIdx);
+            java.util.regex.Matcher um = uuidUrlPattern.matcher(tag.url != null ? tag.url.trim() : "");
+            if (um.matches()) {
+                Integer srcIdx = uuidToResIdx.get(um.group(1).toLowerCase(Locale.ROOT));
+                if (srcIdx != null && !resMatched[srcIdx]) {
+                    tagToResult.put(tIdx, pageResults.get(srcIdx));
+                    tagMatched[tIdx] = true;
+                    resMatched[srcIdx] = true;
+                }
+            }
+        }
+
+        // Stage 1: Caption/AltText Match (for old-format tags without image://N or image://<uuid>)
+        for (int tIdx = 0; tIdx < tags.size(); tIdx++) {
+            if (tagMatched[tIdx]) continue;
             MarkdownImageTag tag = tags.get(tIdx);
             String alt = tag.altText;
             if (alt == null || alt.isBlank()) continue;
@@ -834,7 +960,9 @@ public class ImageProcessingService {
             ProcessedImageResult r = tagToResult.get(tIdx);
             if (r != null && !r.isSkipped() && r.getSourceImage() != null) {
                 SourceImage img = r.getSourceImage();
-                String alt = sanitizeCaptionForAlt(img.getCaption());
+                String alt = isGenericAltText(tag.altText)
+                        ? sanitizeCaptionForAlt(img.getCaption())
+                        : sanitizeCaptionForAlt(tag.altText);
                 sb.append(String.format("![%s](image://%s)", alt, img.getId().toString()));
             } else {
                 sb.append(""); // remove tag if skipped/unmatched
@@ -913,6 +1041,13 @@ public class ImageProcessingService {
 
         int union = words1.size() + words2.size() - intersection;
         return (double) intersection / union;
+    }
+
+    private boolean isGenericAltText(String alt) {
+        if (alt == null || alt.isBlank()) return true;
+        String lower = alt.trim().toLowerCase(Locale.ROOT);
+        return lower.equals("extracted image") || lower.equals("ảnh trích xuất")
+                || lower.equals("image") || lower.equals("ảnh");
     }
 
     private String sanitizeCaptionForAlt(String caption) {

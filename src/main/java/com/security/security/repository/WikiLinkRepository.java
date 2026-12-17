@@ -8,12 +8,14 @@ import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.Collection;
 import java.util.List;
 
 @Repository
 public interface WikiLinkRepository extends JpaRepository<WikiLink, Long> {
     List<WikiLink> findByFromPageId(Long fromPageId);
     List<WikiLink> findByToSlug(String toSlug);
+    List<WikiLink> findByToSlugIn(Collection<String> toSlugs);
 
     @Modifying
     @Transactional

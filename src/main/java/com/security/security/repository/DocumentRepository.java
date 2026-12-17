@@ -70,10 +70,20 @@ public interface DocumentRepository extends JpaRepository<Document, Long> {
 
     List<Document> findByFileHashAndStatus(String fileHash, com.security.security.entity.enumeration.DocStatus status);
 
-    @Modifying
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Transactional
     @Query("UPDATE Document d SET d.pendingSubtasks = CASE WHEN d.pendingSubtasks > 0 THEN d.pendingSubtasks - 1 ELSE 0 END WHERE d.id = :id")
     int decrementPendingSubtasks(@Param("id") Long id);
+
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Transactional
+    @Query("UPDATE Document d SET d.summary = :summary WHERE d.id = :id")
+    int updateSummaryById(@Param("id") Long id, @Param("summary") String summary);
+
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Transactional
+    @Query("UPDATE Document d SET d.processingStage = 'COMPLETED', d.status = com.security.security.entity.enumeration.DocStatus.COMPLETED WHERE d.id = :id AND (d.pendingSubtasks IS NULL OR d.pendingSubtasks <= 0) AND d.status <> com.security.security.entity.enumeration.DocStatus.COMPLETED")
+    int markCompletedIfNoPendingSubtasks(@Param("id") Long id);
 
     @Query("SELECT d FROM Document d WHERE (" +
            "  :isAdmin = true OR " +

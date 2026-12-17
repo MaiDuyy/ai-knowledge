@@ -724,16 +724,20 @@ public class MrpController {
         List<WikiPageRepository.WikiPageMetadata> pages = wikiPageRepository.findAccessibleMetadata(
             normalizedWorkspaceId, normalizedDeptId, perm.isAdmin(), perm.hasHeadRole(), perm.getDeptIdsWhereHead(), perm.getDeptIdsWhereMember());
             
-        // 2. Map pages to Node DTOs and build a set of accessible slugs
-        java.util.Set<String> accessibleSlugs = new java.util.HashSet<>();
-        List<com.security.security.dto.WikiGraphDto.NodeDto> nodes = pages.stream().map(page -> {
-            accessibleSlugs.add(page.getSlug());
-            return com.security.security.dto.WikiGraphDto.NodeDto.builder()
-                .slug(page.getSlug())
-                .title(page.getTitle())
-                .pageType(page.getPageType())
-                .build();
-        }).collect(java.util.stream.Collectors.toList());
+        // 2. Map pages to Node DTOs (deduplicated by slug) and build WeKnora-style slug resolver index
+        java.util.LinkedHashMap<String, com.security.security.dto.WikiGraphDto.NodeDto> uniqueNodes = new java.util.LinkedHashMap<>();
+        for (WikiPageRepository.WikiPageMetadata page : pages) {
+            if (page.getSlug() != null) {
+                uniqueNodes.putIfAbsent(page.getSlug(), com.security.security.dto.WikiGraphDto.NodeDto.builder()
+                    .slug(page.getSlug())
+                    .title(page.getTitle())
+                    .pageType(page.getPageType())
+                    .build());
+            }
+        }
+        List<com.security.security.dto.WikiGraphDto.NodeDto> nodes = new java.util.ArrayList<>(uniqueNodes.values());
+        com.security.security.util.WikiSlugResolver.Index slugIndex =
+                com.security.security.util.WikiSlugResolver.fromMetadata(pages);
         
         // 3. Fetch all edges for the accessible pages
         List<Long> pageIds = pages.stream().map(WikiPageRepository.WikiPageMetadata::getId).collect(java.util.stream.Collectors.toList());
@@ -744,17 +748,22 @@ public class MrpController {
             
             // Map the source page IDs to their slugs for building edges
             Map<Long, String> pageIdToSlugMap = pages.stream()
-                .collect(java.util.stream.Collectors.toMap(WikiPageRepository.WikiPageMetadata::getId, WikiPageRepository.WikiPageMetadata::getSlug));
+                .collect(java.util.stream.Collectors.toMap(
+                        WikiPageRepository.WikiPageMetadata::getId,
+                        WikiPageRepository.WikiPageMetadata::getSlug,
+                        (first, second) -> first));
+            java.util.Set<String> seenEdges = new java.util.HashSet<>();
                 
             for (com.security.security.entity.WikiLink link : dbLinks) {
                 String fromSlug = pageIdToSlugMap.get(link.getFromPageId());
-                String toSlug = link.getToSlug();
+                String resolvedToSlug = slugIndex.resolveLiveSlug(link.getToSlug());
                 
-                // Only include the edge if both source and target pages are accessible in the current workspace
-                if (fromSlug != null && accessibleSlugs.contains(toSlug)) {
+                // Only include non-self, deduplicated edges whose target resolves to an accessible node
+                if (fromSlug != null && resolvedToSlug != null && !fromSlug.equals(resolvedToSlug)
+                        && seenEdges.add(fromSlug + "->" + resolvedToSlug)) {
                     edges.add(com.security.security.dto.WikiGraphDto.EdgeDto.builder()
                         .from(fromSlug)
-                        .to(toSlug)
+                        .to(resolvedToSlug)
                         .build());
                 }
             }
@@ -1083,16 +1092,20 @@ public class MrpController {
         List<WikiPageRepository.WikiPageMetadata> pages = wikiPageRepository.findAllAccessibleMetadata(
                 true, perm.hasHeadRole(), perm.getDeptIdsWhereHead(), perm.getDeptIdsWhereMember());
                 
-        // Map pages to Node DTOs and build a set of accessible slugs
-        java.util.Set<String> accessibleSlugs = new java.util.HashSet<>();
-        List<com.security.security.dto.WikiGraphDto.NodeDto> nodes = pages.stream().map(page -> {
-            accessibleSlugs.add(page.getSlug());
-            return com.security.security.dto.WikiGraphDto.NodeDto.builder()
-                .slug(page.getSlug())
-                .title(page.getTitle())
-                .pageType(page.getPageType())
-                .build();
-        }).collect(java.util.stream.Collectors.toList());
+        // Map pages to Node DTOs (deduplicated by slug) and build WeKnora-style slug resolver index
+        java.util.LinkedHashMap<String, com.security.security.dto.WikiGraphDto.NodeDto> uniqueNodes = new java.util.LinkedHashMap<>();
+        for (WikiPageRepository.WikiPageMetadata page : pages) {
+            if (page.getSlug() != null) {
+                uniqueNodes.putIfAbsent(page.getSlug(), com.security.security.dto.WikiGraphDto.NodeDto.builder()
+                    .slug(page.getSlug())
+                    .title(page.getTitle())
+                    .pageType(page.getPageType())
+                    .build());
+            }
+        }
+        List<com.security.security.dto.WikiGraphDto.NodeDto> nodes = new java.util.ArrayList<>(uniqueNodes.values());
+        com.security.security.util.WikiSlugResolver.Index slugIndex =
+                com.security.security.util.WikiSlugResolver.fromMetadata(pages);
         
         // Fetch all edges for the pages
         List<Long> pageIds = pages.stream().map(WikiPageRepository.WikiPageMetadata::getId).collect(java.util.stream.Collectors.toList());
@@ -1102,16 +1115,21 @@ public class MrpController {
             List<com.security.security.entity.WikiLink> dbLinks = wikiLinkRepository.findByFromPageIdIn(pageIds);
             
             Map<Long, String> pageIdToSlugMap = pages.stream()
-                .collect(java.util.stream.Collectors.toMap(WikiPageRepository.WikiPageMetadata::getId, WikiPageRepository.WikiPageMetadata::getSlug));
+                .collect(java.util.stream.Collectors.toMap(
+                        WikiPageRepository.WikiPageMetadata::getId,
+                        WikiPageRepository.WikiPageMetadata::getSlug,
+                        (first, second) -> first));
+            java.util.Set<String> seenEdges = new java.util.HashSet<>();
                 
             for (com.security.security.entity.WikiLink link : dbLinks) {
                 String fromSlug = pageIdToSlugMap.get(link.getFromPageId());
-                String toSlug = link.getToSlug();
+                String resolvedToSlug = slugIndex.resolveLiveSlug(link.getToSlug());
                 
-                if (fromSlug != null && accessibleSlugs.contains(toSlug)) {
+                if (fromSlug != null && resolvedToSlug != null && !fromSlug.equals(resolvedToSlug)
+                        && seenEdges.add(fromSlug + "->" + resolvedToSlug)) {
                     edges.add(com.security.security.dto.WikiGraphDto.EdgeDto.builder()
                         .from(fromSlug)
-                        .to(toSlug)
+                        .to(resolvedToSlug)
                         .build());
                 }
             }
